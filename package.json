@@ -1,0 +1,36 @@
+{
+  "name": "ant-eyes",
+  "version": "4.0.0",
+  "description": "Zero-daemon CLI tool for Linux server troubleshooting, security operations, and single-node middleware deployment",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "ant-eyes": "dist/cli.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "files": [
+    "dist",
+    "scripts/bootstrap.sh",
+    "scripts/build-offline-bundle.sh",
+    "README.md",
+    "README.en.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@clack/prompts": "^0.11.0",
+    "commander": "^13.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.0",
+    "tsup": "^8.5.1",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4"
+  }
+}

@@ -12,7 +12,7 @@ import {
   text,
 } from '@clack/prompts';
 import { runCommand } from './core/exec.js';
-import { validateCronExpr } from './core/guard.js';
+import { validateCronExpr, validateIpOrCidr } from './core/guard.js';
 import { detectPlatform } from './core/platform.js';
 import type { CommandGroup, GlobalOptions, ModuleResult, Severity } from './core/types.js';
 import {
@@ -29,6 +29,7 @@ import { CRON_PRESETS, runSysCron, validateCronCommand } from './modules/sys/cro
 import { runSysTime, validateTimezone } from './modules/sys/time.js';
 import { normalizeMountPoint, runSysDisk, type SysDiskData } from './modules/sys/disk.js';
 import { runSysRepo, type MirrorProvider } from './modules/sys/repo.js';
+import { parseProbeTarget, runNetProbe } from './modules/net/probe.js';
 
 /** Real-time host status snapshot displayed in the interactive top bar. */
 export interface HeaderSnapshot {
@@ -630,6 +631,57 @@ async function runInteractiveSysRepo(
   return runSysRepo({ ...globalOpts, action: 'restore', confirm: confirmFn });
 }
 
+async function runInteractiveNetProbe(
+  globalOpts: GlobalOptions,
+): Promise<ModuleResult<unknown> | null> {
+  const targetInput = await text({
+    message: '请输入探测目标 (域名 / IP / host:port / http(s)://...):',
+    placeholder: '127.0.0.1:80 或 https://example.com',
+    validate: (val) => {
+      try {
+        parseProbeTarget(val.trim());
+        return undefined;
+      } catch (err) {
+        return err instanceof Error ? err.message : '探测目标格式无效';
+      }
+    },
+  });
+  if (isCancel(targetInput)) {
+    return null;
+  }
+
+  const dnsInput = await text({
+    message: '可选：输入对比 DNS 服务器 IP (直接回车跳过):',
+    placeholder: '223.5.5.5',
+    defaultValue: '',
+    validate: (val) => {
+      const trimmed = val.trim();
+      if (!trimmed) {
+        return undefined;
+      }
+      return validateIpOrCidr(trimmed) && !trimmed.includes('/')
+        ? undefined
+        : '请输入合法的 DNS 服务器单播 IP';
+    },
+  });
+  if (isCancel(dnsInput)) {
+    return null;
+  }
+
+  const target = targetInput.trim();
+  const dns = dnsInput.trim() || undefined;
+  const s = spinner();
+  s.start(`正在执行多协议探测 (${target})...`);
+  try {
+    const result = await runNetProbe(target, { ...globalOpts, dns });
+    s.stop(`多协议探测 (${target}) 完成`);
+    return result;
+  } catch (err) {
+    s.stop(`多协议探测 (${target}) 失败`, 1);
+    throw err;
+  }
+}
+
 async function executeEntryInteractively(
   entry: RegistryCommand,
   globalOpts: GlobalOptions,
@@ -645,6 +697,8 @@ async function executeEntryInteractively(
       return runInteractiveSysDisk(globalOpts, confirmFn);
     case 'sys.repo':
       return runInteractiveSysRepo(globalOpts, confirmFn);
+    case 'net.probe':
+      return runInteractiveNetProbe(globalOpts);
     default: {
       if (entry.mode === 'read') {
         const s = spinner();

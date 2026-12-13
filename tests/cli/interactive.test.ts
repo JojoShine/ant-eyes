@@ -119,11 +119,27 @@ describe('interactive home and group menus', () => {
     expect(mockOutro).toHaveBeenCalledTimes(1);
   });
 
-  it('handles unpopulated group menu (e.g. net) gracefully without crashing', async () => {
+  it('handles unpopulated group menu (e.g. sec) gracefully without crashing', async () => {
     const { startInteractiveGroup } = await import('../../src/interactive.js');
 
-    await startInteractiveGroup('net', { noColor: true });
+    await startInteractiveGroup('sec', { noColor: true });
     expect(mockNote).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders [只读] badges for net submenu commands (info, arp, ports, probe) and exits cleanly on cancel', async () => {
+    const { startInteractiveGroup } = await import('../../src/interactive.js');
+    mockSelect.mockResolvedValueOnce(CANCEL_SYM);
+
+    await startInteractiveGroup('net', { noColor: true });
+    expect(mockSelect).toHaveBeenCalledTimes(1);
+    const netMenuArg = mockSelect.mock.calls[0][0] as {
+      options: { value: string; label: string }[];
+    };
+    const labels = netMenuArg.options.map((o) => o.label);
+    expect(labels.some((l) => l.includes('info') && l.includes('[只读]'))).toBe(true);
+    expect(labels.some((l) => l.includes('arp') && l.includes('[只读]'))).toBe(true);
+    expect(labels.some((l) => l.includes('ports') && l.includes('[只读]'))).toBe(true);
+    expect(labels.some((l) => l.includes('probe') && l.includes('[只读]'))).toBe(true);
   });
 
   it('wires confirm callback for interactive write commands and executes registered next-step jumps', async () => {

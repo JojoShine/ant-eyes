@@ -74,6 +74,15 @@ describe('command registry (TOP_GROUPS, COMMANDS, helpers)', () => {
     const parsed = parseCliCommandString('ant-eyes sys time --sync-now');
     expect(parsed?.entry.id).toBe('sys.time');
     expect(parsed?.args).toEqual(['--sync-now']);
+
+    const netCmds = getCommandsByGroup('net');
+    expect(netCmds.map((c) => c.id)).toEqual([
+      'net.info',
+      'net.arp',
+      'net.ports',
+      'net.probe',
+    ]);
+    expect(findCommandByCliString('ant-eyes net probe 127.0.0.1:80 --dns 8.8.8.8')?.id).toBe('net.probe');
   });
 });
 
@@ -271,6 +280,25 @@ describe('CLI program builder and dispatch', () => {
     );
     expect(diskCode).toBe(0);
     expect(JSON.parse(diskOut.join('\n')).data.mountPoint).toBe('/boot');
+
+    const probeEntry = findCommandById('net.probe')!;
+    const probeSpy = vi.spyOn(probeEntry, 'run').mockResolvedValue({
+      title: 'mock',
+      summary: 'mock',
+      data: {},
+      findings: [],
+      nextSteps: [],
+    });
+    const probeCode = await runCli(
+      ['node', 'ant-eyes', 'net', 'probe', '127.0.0.1:80', '--dns', '8.8.8.8', '--json'],
+      { writeOut: () => {}, writeErr: () => {} },
+    );
+    expect(probeCode).toBe(0);
+    expect(probeSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ dns: '8.8.8.8', json: true }),
+      '127.0.0.1:80',
+    );
+    probeSpy.mockRestore();
   });
 
   it('displays help cleanly with exit code 0 and rejects unknown subcommands with non-zero exit code', async () => {

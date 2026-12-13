@@ -14,6 +14,10 @@ import {
   type MirrorProvider,
   type SysRepoAction,
 } from './modules/sys/repo.js';
+import { runNetInfo, type NetInfoData } from './modules/net/info.js';
+import { runNetArp, type ArpEntry } from './modules/net/arp.js';
+import { runNetPorts, type NetPortsData } from './modules/net/ports.js';
+import { runNetProbe, type ProbeData } from './modules/net/probe.js';
 
 /** Metadata for one of the 5 top-level navigation groups. */
 export interface TopGroupMeta {
@@ -268,6 +272,194 @@ function formatSysDiskTable(result: ModuleResult<unknown>, opts: GlobalOptions):
   );
 }
 
+function formatNetInfoTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
+  const data = result.data as Partial<NetInfoData> | undefined;
+  if (!data || typeof data !== 'object') {
+    return '';
+  }
+
+  const sections: string[] = [];
+
+  if (Array.isArray(data.interfaces) && data.interfaces.length > 0) {
+    sections.push(
+      renderTable(
+        ['网卡', '状态', 'IPv4', '速率', '丢包/错包', 'MAC', 'MTU', 'IPv6'],
+        data.interfaces.map((i) => [
+          i.name,
+          i.state,
+          i.ipv4.join(', ') || '-',
+          i.speed ?? '-',
+          `${i.rxDropped + i.txDropped}/${i.rxErrors + i.txErrors}`,
+          i.mac || '-',
+          i.mtu > 0 ? String(i.mtu) : '-',
+          i.ipv6.join(', ') || '-',
+        ]),
+        { noColor: opts.noColor },
+      ),
+    );
+  }
+
+  if (Array.isArray(data.routes) && data.routes.length > 0) {
+    sections.push(
+      renderTable(
+        ['目标网段', '网关', '出接口', '协议', 'Metric'],
+        data.routes.map((r) => [
+          r.destination,
+          r.gateway ?? '-',
+          r.dev ?? '-',
+          r.proto ?? '-',
+          r.metric !== null ? String(r.metric) : '-',
+        ]),
+        { noColor: opts.noColor },
+      ),
+    );
+  }
+
+  if (data.dns) {
+    sections.push(
+      renderTable(
+        ['DNS 配置项', '值'],
+        [
+          ['Nameservers', data.dns.nameservers.join(', ') || '-'],
+          ['Search', data.dns.search.join(', ') || '-'],
+        ],
+        { noColor: opts.noColor },
+      ),
+    );
+  }
+
+  return sections.join('\n\n');
+}
+
+function formatNetArpTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
+  const entries = result.data as ArpEntry[] | undefined;
+  if (!Array.isArray(entries) || entries.length === 0) {
+    return '';
+  }
+  return renderTable(
+    ['IP', '状态', 'MAC', '网卡'],
+    entries.map((e) => [e.ip, e.state, e.mac || '-', e.dev || '-']),
+    { noColor: opts.noColor },
+  );
+}
+
+function formatNetPortsTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
+  const data = result.data as Partial<NetPortsData> | undefined;
+  if (!data || typeof data !== 'object') {
+    return '';
+  }
+
+  const sections: string[] = [];
+
+  if (Array.isArray(data.listening) && data.listening.length > 0) {
+    sections.push(
+      renderTable(
+        ['端口', '协议', '绑定地址', '进程', '暴露风险', 'PID'],
+        data.listening.map((p) => [
+          String(p.port),
+          p.proto.toUpperCase(),
+          p.bind,
+          p.process || '-',
+          p.exposedSensitive ? 'WARN(公网暴露)' : '正常',
+          p.pid !== null ? String(p.pid) : '-',
+        ]),
+        { noColor: opts.noColor },
+      ),
+    );
+  }
+
+  if (data.tcp && data.tcp.total > 0) {
+    const stateRows = Object.entries(data.tcp.states)
+      .sort((a, b) => b[1] - a[1])
+      .map(([state, count]) => [state, String(count)]);
+    if (stateRows.length > 0) {
+      sections.push(renderTable(['TCP 状态', '连接数'], stateRows, { noColor: opts.noColor }));
+    }
+
+    if (data.tcp.topRemoteIps.length > 0) {
+      sections.push(
+        renderTable(
+          ['Top 对端 IP', '连接数'],
+          data.tcp.topRemoteIps.map((item) => [item.ip, String(item.count)]),
+          { noColor: opts.noColor },
+        ),
+      );
+    }
+  }
+
+  return sections.join('\n\n');
+}
+
+function formatNetProbeTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
+  const data = result.data as Partial<ProbeData> | undefined;
+  if (!data || !data.dns || !data.ping || !data.tcp || !data.http || !data.trace) {
+    return '';
+  }
+
+  const rows: string[][] = [
+    [
+      'DNS',
+      data.dns.status.toUpperCase(),
+      `${data.dns.durationMs} ms`,
+      data.dns.status === 'ok'
+        ? `${data.dns.server}: ${data.dns.addresses.join(', ')}`
+        : data.dns.status === 'skipped'
+          ? 'IP 地址'
+          : data.dns.error ?? '-',
+    ],
+    [
+      'ICMP Ping',
+      data.ping.status.toUpperCase(),
+      data.ping.avgMs !== null ? `${data.ping.avgMs} ms` : '-',
+      data.ping.lossPercent !== null
+        ? `丢包 ${data.ping.lossPercent}% (${data.ping.received ?? 0}/${data.ping.transmitted ?? 0})`
+        : data.ping.error ?? '-',
+    ],
+    [
+      'TCP 端口',
+      data.tcp.status.toUpperCase(),
+      data.tcp.latencyMs !== null ? `${data.tcp.latencyMs} ms` : '-',
+      data.tcp.status === 'skipped' ? '未指定端口' : data.tcp.message,
+    ],
+    [
+      'HTTP/TLS',
+      data.http.status.toUpperCase(),
+      data.http.ttfbMs !== null ? `${data.http.ttfbMs} ms` : '-',
+      data.http.status === 'ok'
+        ? `HTTP ${data.http.statusCode ?? '-'}${data.http.redirectLocation ? ` -> ${data.http.redirectLocation}` : ''}${data.http.tls ? ` | TLS ${data.http.tls.daysRemaining ?? '-'}d (${data.http.tls.issuer ?? '-'})` : ''}`
+        : data.http.status === 'skipped'
+          ? '非 HTTP URL'
+          : data.http.error ?? '-',
+    ],
+    [
+      '路由追踪',
+      data.trace.status.toUpperCase(),
+      '-',
+      data.trace.hops.length > 0
+        ? `${data.trace.tool ?? 'trace'} 共 ${data.trace.hops.length} 跳`
+        : data.trace.suggestion ?? data.trace.error ?? '-',
+    ],
+  ];
+
+  const sections = [renderTable(['探测项', '状态', '耗时', '结果摘要'], rows, { noColor: opts.noColor })];
+
+  if (data.trace.hops.length > 0) {
+    sections.push(
+      renderTable(
+        ['跳数', '节点', 'RTT'],
+        data.trace.hops.map((h) => [
+          String(h.hop),
+          h.host,
+          h.rttMs !== null ? `${h.rttMs} ms` : '*',
+        ]),
+        { noColor: opts.noColor },
+      ),
+    );
+  }
+
+  return sections.join('\n\n');
+}
+
 type ExtraOpts = Record<string, unknown>;
 
 function strOpt(val: unknown): string | undefined {
@@ -425,6 +617,62 @@ export const COMMANDS: RegistryCommand[] = [
         offlineDir,
       });
     },
+  },
+  {
+    id: 'net.info',
+    group: 'net',
+    name: 'info',
+    title: '网卡、路由与 DNS 信息',
+    description: '网卡状态/IP/MAC/MTU/速率/丢包错包、路由表与 DNS 配置',
+    mode: 'read',
+    command: 'ant-eyes net info',
+    run: (opts) => runNetInfo(opts),
+    formatTable: formatNetInfoTable,
+  },
+  {
+    id: 'net.arp',
+    group: 'net',
+    name: 'arp',
+    title: 'ARP 与邻居表',
+    description: 'ARP/邻居表解析、FAILED/INCOMPLETE 与异常共享 MAC 告警',
+    mode: 'read',
+    command: 'ant-eyes net arp',
+    run: (opts) => runNetArp(opts),
+    formatTable: formatNetArpTable,
+  },
+  {
+    id: 'net.ports',
+    group: 'net',
+    name: 'ports',
+    title: '端口监听与连接状态',
+    description: '监听端口与 PID 映射、敏感端口暴露检测、TCP 状态与对端 Top 10 IP',
+    mode: 'read',
+    command: 'ant-eyes net ports',
+    run: (opts) => runNetPorts(opts),
+    formatTable: formatNetPortsTable,
+  },
+  {
+    id: 'net.probe',
+    group: 'net',
+    name: 'probe',
+    title: '多协议连通性探测',
+    description: 'DNS / ICMP Ping / TCP 端口 / HTTP+TLS / 路由追踪一站式探测',
+    mode: 'read',
+    command: 'ant-eyes net probe',
+    arguments: [
+      { syntax: '[target]', description: '探测目标 (域名 / IP / host:port / http(s)://...)' },
+    ],
+    options: [
+      { flags: '--dns <server>', description: '指定用于对比解析的 DNS 服务器 IP' },
+    ],
+    run: (opts, ...args) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      return runNetProbe(strOpt(args[0]), {
+        ...opts,
+        dns: strOpt(raw.dns),
+      });
+    },
+    formatTable: formatNetProbeTable,
   },
 ];
 

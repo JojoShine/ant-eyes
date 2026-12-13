@@ -263,6 +263,35 @@ async function collectTimeStatus(
   return status;
 }
 
+interface TimezoneActionOutcome {
+  timezone: string;
+  command: string;
+  dryRun: boolean;
+  status: 'applied' | 'planned';
+}
+
+function buildTimezoneFinding(outcome: TimezoneActionOutcome): Finding {
+  return {
+    severity: 'ok',
+    title: outcome.dryRun ? '时区切换演练就绪' : '时区切换成功',
+    detail: `目标时区: ${outcome.timezone} (${outcome.command})`,
+  };
+}
+
+function formatWithTimezoneSummary(
+  tzOutcome: TimezoneActionOutcome | null,
+  syncSummary: string,
+): string {
+  if (!tzOutcome) {
+    return syncSummary;
+  }
+  const cleanSync = syncSummary.replace(/^\[DRY-RUN\]\s*/, '');
+  if (tzOutcome.status === 'planned') {
+    return `[DRY-RUN] 预览设置时区为 ${tzOutcome.timezone}；${cleanSync}`;
+  }
+  return `已设置时区为 ${tzOutcome.timezone}；${cleanSync}`;
+}
+
 /**
  * Inspect timezone and NTP/Chrony sync status, or update timezone / trigger immediate NTP sync.
  */
@@ -272,6 +301,25 @@ export async function runSysTime(
   const runner = opts.runner ?? runCommand;
   const existsFn = opts.commandExistsFn ?? commandExists;
   const dryRun = Boolean(opts.dryRun);
+  const ntpServer = opts.ntpServer?.trim() || 'ntp.aliyun.com';
+
+  if (opts.syncNow && !NTP_SERVER_RE.test(ntpServer)) {
+    return {
+      title: '立即同步系统时间 (sys time)',
+      summary: `无效的 NTP 服务器地址: "${ntpServer}"`,
+      data: { ntpServer },
+      findings: [
+        {
+          severity: 'crit',
+          title: '无效的 NTP 服务器格式',
+          detail: `NTP 服务器 "${ntpServer}" 包含非法字符`,
+        },
+      ],
+      nextSteps: [],
+    };
+  }
+
+  let tzOutcome: TimezoneActionOutcome | null = null;
 
   if (opts.setTimezone !== undefined) {
     const tz = opts.setTimezone.trim();
@@ -329,41 +377,25 @@ export async function runSysTime(
       };
     }
 
+    tzOutcome = {
+      timezone: tz,
+      command: res.command || plannedCmd,
+      dryRun,
+      status: dryRun ? 'planned' : 'applied',
+    };
+
     if (!opts.syncNow) {
       return {
         title: '设置系统时区 (sys time)',
         summary: dryRun ? `[DRY-RUN] 预览设置时区为 ${tz}` : `已将系统时区切换为 ${tz}`,
-        data: { dryRun, setTimezone: tz, executedCommand: res.command || plannedCmd },
-        findings: [
-          {
-            severity: 'ok',
-            title: dryRun ? '时区切换演练就绪' : '时区切换成功',
-            detail: `目标时区: ${tz} (${res.command || plannedCmd})`,
-          },
-        ],
+        data: { dryRun, setTimezone: tz, timezoneResult: tzOutcome, executedCommand: tzOutcome.command },
+        findings: [buildTimezoneFinding(tzOutcome)],
         nextSteps: [{ label: '查看当前时间与同步状态', command: 'ant-eyes sys time' }],
       };
     }
   }
 
   if (opts.syncNow) {
-    const ntpServer = opts.ntpServer?.trim() || 'ntp.aliyun.com';
-    if (!NTP_SERVER_RE.test(ntpServer)) {
-      return {
-        title: '立即同步系统时间 (sys time)',
-        summary: `无效的 NTP 服务器地址: "${ntpServer}"`,
-        data: { ntpServer },
-        findings: [
-          {
-            severity: 'crit',
-            title: '无效的 NTP 服务器格式',
-            detail: `NTP 服务器 "${ntpServer}" 包含非法字符`,
-          },
-        ],
-        nextSteps: [],
-      };
-    }
-
     let syncBin = '';
     let syncArgs: string[] = [];
 
@@ -384,34 +416,47 @@ export async function runSysTime(
       });
 
       if (dep.status === 'declined') {
+        const findings: Finding[] = [
+          ...(tzOutcome ? [buildTimezoneFinding(tzOutcome)] : []),
+          {
+            severity: 'warn',
+            title: '缺少 chronyc / ntpdate 且用户取消安装',
+            detail: dep.actions.join('；'),
+          },
+        ];
         return {
           title: '立即同步系统时间 (sys time)',
-          summary: '已取消安装时间同步工具 (chrony)',
-          data: { dependency: dep },
-          findings: [
-            {
-              severity: 'warn',
-              title: '缺少 chronyc / ntpdate 且用户取消安装',
-              detail: dep.actions.join('；'),
-            },
-          ],
+          summary: formatWithTimezoneSummary(tzOutcome, '已取消安装时间同步工具 (chrony)'),
+          data: {
+            dependency: dep,
+            ...(tzOutcome ? { setTimezone: tzOutcome.timezone, timezoneResult: tzOutcome } : {}),
+          },
+          findings,
           nextSteps: [],
         };
       }
 
       if (dep.status === 'offline-needed') {
+        const findings: Finding[] = [
+          ...(tzOutcome ? [buildTimezoneFinding(tzOutcome)] : []),
+          {
+            severity: 'warn',
+            title: '缺少时间同步依赖工具',
+            detail: dep.hint ?? dep.actions.join('；'),
+            nextCommand: 'ant-eyes sys repo --action load-offline /opt/ant-eyes/offline-repo',
+          },
+        ];
         return {
           title: '立即同步系统时间 (sys time)',
-          summary: '缺少时间同步工具 (chronyc / ntpdate)，且当前软件源不可达',
-          data: { dependency: dep },
-          findings: [
-            {
-              severity: 'warn',
-              title: '缺少时间同步依赖工具',
-              detail: dep.hint ?? dep.actions.join('；'),
-              nextCommand: 'ant-eyes sys repo --action load-offline /opt/ant-eyes/offline-repo',
-            },
-          ],
+          summary: formatWithTimezoneSummary(
+            tzOutcome,
+            '缺少时间同步工具 (chronyc / ntpdate)，且当前软件源不可达',
+          ),
+          data: {
+            dependency: dep,
+            ...(tzOutcome ? { setTimezone: tzOutcome.timezone, timezoneResult: tzOutcome } : {}),
+          },
+          findings,
           nextSteps: [
             {
               label: '挂载本地离线软件源后重试',
@@ -431,57 +476,78 @@ export async function runSysTime(
       `确认执行时间同步命令 "${plannedCmd}"?`,
     );
     if (!approved) {
+      const findings: Finding[] = [
+        ...(tzOutcome ? [buildTimezoneFinding(tzOutcome)] : []),
+        {
+          severity: 'warn',
+          title: '已取消时间同步',
+          detail: `拟执行命令: ${plannedCmd}`,
+        },
+      ];
       return {
         title: '立即同步系统时间 (sys time)',
-        summary: '操作已取消 (未获确认)',
-        data: { cancelled: true, plannedCommand: plannedCmd },
-        findings: [
-          {
-            severity: 'warn',
-            title: '已取消时间同步',
-            detail: `拟执行命令: ${plannedCmd}`,
-          },
-        ],
+        summary: formatWithTimezoneSummary(tzOutcome, '时间同步操作已取消 (未获确认)'),
+        data: {
+          cancelled: true,
+          plannedCommand: plannedCmd,
+          ...(tzOutcome ? { setTimezone: tzOutcome.timezone, timezoneResult: tzOutcome } : {}),
+        },
+        findings,
         nextSteps: [],
       };
     }
 
     const res = await runner(syncBin, syncArgs, { dryRun, timeoutMs: 10000 });
     if (!dryRun && res.code !== 0) {
+      const findings: Finding[] = [
+        ...(tzOutcome ? [buildTimezoneFinding(tzOutcome)] : []),
+        {
+          severity: 'warn',
+          title: '时间同步失败',
+          detail: res.stderr.trim() || res.stdout.trim() || `${syncBin} exited with code ${res.code}`,
+        },
+      ];
       return {
         title: '立即同步系统时间 (sys time)',
-        summary: `执行 ${plannedCmd} 失败`,
-        data: { command: res.command || plannedCmd, stdout: res.stdout, stderr: res.stderr },
-        findings: [
-          {
-            severity: 'warn',
-            title: '时间同步失败',
-            detail: res.stderr.trim() || res.stdout.trim() || `${syncBin} exited with code ${res.code}`,
-          },
-        ],
+        summary: formatWithTimezoneSummary(tzOutcome, `执行 ${plannedCmd} 失败`),
+        data: {
+          command: res.command || plannedCmd,
+          stdout: res.stdout,
+          stderr: res.stderr,
+          ...(tzOutcome ? { setTimezone: tzOutcome.timezone, timezoneResult: tzOutcome } : {}),
+        },
+        findings,
         nextSteps: [{ label: '检查 chronyd / ntpd 服务状态', command: 'systemctl status chronyd' }],
       };
     }
 
-    const tzPrefix = opts.setTimezone ? `已设置时区为 ${opts.setTimezone.trim()}，` : '';
+    const executedCmd = res.command || plannedCmd;
+    const findings: Finding[] = [
+      ...(tzOutcome ? [buildTimezoneFinding(tzOutcome)] : []),
+      {
+        severity: 'ok',
+        title: dryRun ? '时间同步演练就绪' : '系统时间同步成功',
+        detail: res.stdout.trim() || executedCmd,
+      },
+    ];
     return {
       title: '立即同步系统时间 (sys time)',
       summary: dryRun
-        ? `[DRY-RUN] 预览时间同步: ${plannedCmd}`
-        : `${tzPrefix}已完成时间同步 (${plannedCmd})`,
+        ? formatWithTimezoneSummary(tzOutcome, `[DRY-RUN] 预览时间同步: ${plannedCmd}`)
+        : formatWithTimezoneSummary(tzOutcome, `已完成时间同步 (${plannedCmd})`),
       data: {
         dryRun,
-        setTimezone: opts.setTimezone,
-        executedCommand: res.command || plannedCmd,
+        ...(tzOutcome
+          ? {
+              setTimezone: tzOutcome.timezone,
+              timezoneResult: tzOutcome,
+              executedCommands: [tzOutcome.command, executedCmd],
+            }
+          : { executedCommands: [executedCmd] }),
+        executedCommand: executedCmd,
         output: res.stdout.trim(),
       },
-      findings: [
-        {
-          severity: 'ok',
-          title: dryRun ? '时间同步演练就绪' : '系统时间同步成功',
-          detail: res.stdout.trim() || plannedCmd,
-        },
-      ],
+      findings,
       nextSteps: [{ label: '查看最新时间与同步精度', command: 'ant-eyes sys time' }],
     };
   }

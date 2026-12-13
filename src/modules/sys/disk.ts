@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import { runCommand } from '../../core/exec.js';
 import { backupFile, validateSafePath } from '../../core/guard.js';
 import type {
@@ -386,6 +387,24 @@ export function filterSafeMountableDevices(devices: BlockDevice[]): BlockDevice[
 }
 
 /**
+ * Canonicalize a mount point path using POSIX normalization and strip trailing slashes (except `/`).
+ */
+export function normalizeMountPoint(raw: string): string {
+  if (typeof raw !== 'string') {
+    throw new Error(`Unsafe or invalid mount point: ${String(raw)}`);
+  }
+  const trimmed = raw.trim();
+  if (!validateSafePath(trimmed) || /\s/.test(trimmed)) {
+    throw new Error(`Unsafe or invalid mount point: ${String(raw)}`);
+  }
+  const normalized = path.posix.normalize(trimmed).replace(/\/+$/, '') || '/';
+  if (!validateSafePath(normalized) || /\s/.test(normalized)) {
+    throw new Error(`Unsafe or invalid mount point: ${String(raw)}`);
+  }
+  return normalized;
+}
+
+/**
  * Validate UUID, safe mount path, and supported filesystem (`ext4`/`xfs`/`btrfs`)
  * and build a canonical `/etc/fstab` line.
  */
@@ -393,13 +412,73 @@ export function buildFstabLine(uuid: string, mountPoint: string, fsType: string)
   if (typeof uuid !== 'string' || !UUID_RE.test(uuid)) {
     throw new Error(`Invalid block device UUID: ${String(uuid)}`);
   }
-  if (!validateSafePath(mountPoint) || /\s/.test(mountPoint)) {
-    throw new Error(`Unsafe or invalid mount point: ${String(mountPoint)}`);
-  }
+  const canonicalMount = normalizeMountPoint(mountPoint);
   if (!SUPPORTED_FS_TYPES.has(fsType)) {
     throw new Error(`Unsupported filesystem type "${fsType}". Allowed: ext4, xfs, btrfs`);
   }
-  return `UUID=${uuid} ${mountPoint} ${fsType} defaults,nofail 0 2`;
+  return `UUID=${uuid} ${canonicalMount} ${fsType} defaults,nofail 0 2`;
+}
+
+function normalizeMountForMatch(raw: string): string {
+  const unescaped = raw.trim().replace(/\\040/g, ' ');
+  if (!unescaped.startsWith('/')) {
+    return unescaped;
+  }
+  return path.posix.normalize(unescaped).replace(/\/+$/, '') || '/';
+}
+
+async function detectMountCollision(
+  mountPoint: string,
+  devicePath: string,
+  devices: BlockDevice[],
+  fstabPath: string,
+): Promise<{ reason: string; source: 'mounted' | 'fstab' } | null> {
+  for (const dev of devices) {
+    for (const mp of getAllMountpoints(dev)) {
+      if (normalizeMountForMatch(mp) === mountPoint) {
+        return {
+          source: 'mounted',
+          reason: `挂载点 ${mountPoint} 已被设备 ${dev.path ?? `/dev/${dev.name}`} 挂载占用`,
+        };
+      }
+    }
+  }
+
+  let fstabContent: string | null = null;
+  try {
+    fstabContent = await fs.readFile(fstabPath, 'utf8');
+  } catch {
+    fstabContent = null;
+  }
+
+  if (fstabContent) {
+    for (const line of fstabContent.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) {
+        continue;
+      }
+      const cols = trimmed.split(/\s+/);
+      if (cols.length < 2) {
+        continue;
+      }
+      const spec = cols[0];
+      const target = normalizeMountForMatch(cols[1]);
+      if (target === mountPoint) {
+        return {
+          source: 'fstab',
+          reason: `${fstabPath} 中已存在挂载点 ${mountPoint} 的配置 (${spec})`,
+        };
+      }
+      if (spec === devicePath) {
+        return {
+          source: 'fstab',
+          reason: `${fstabPath} 中已存在设备 ${devicePath} 的配置`,
+        };
+      }
+    }
+  }
+
+  return null;
 }
 
 async function probeBlockDevices(runner: CommandRunner): Promise<{
@@ -518,11 +597,11 @@ export async function runSysDisk(
 
   // action === 'mount'
   const rawDevice = opts.device?.trim() ?? '';
-  const mountPoint = opts.mountPoint?.trim() ?? '';
+  const rawMountPoint = opts.mountPoint?.trim() ?? '';
   const fsTypeRaw = opts.fsType?.trim() ?? 'ext4';
   const fstabPath = opts.fstabPath ?? '/etc/fstab';
 
-  if (!rawDevice || !mountPoint) {
+  if (!rawDevice || !rawMountPoint) {
     return {
       title: '磁盘格式化与挂载 (sys disk mount)',
       summary: '缺少必需参数: --device 与 --mount',
@@ -557,16 +636,23 @@ export async function runSysDisk(
     };
   }
 
-  if (!validateSafePath(mountPoint) || /\s/.test(mountPoint) || PROTECTED_MOUNTPOINTS.has(mountPoint)) {
+  let mountPoint = '';
+  try {
+    mountPoint = normalizeMountPoint(rawMountPoint);
+  } catch {
+    mountPoint = '';
+  }
+
+  if (!mountPoint || PROTECTED_MOUNTPOINTS.has(mountPoint)) {
     return {
       title: '磁盘格式化与挂载 (sys disk mount)',
-      summary: `禁止使用系统保护路径或非法路径作为挂载点: "${mountPoint}"`,
-      data: { devices, safeMountable, dfOutput, lsblkMode },
+      summary: `禁止使用系统保护路径或非法路径作为挂载点: "${rawMountPoint}"`,
+      data: { devices, safeMountable, dfOutput, lsblkMode, mountPoint: mountPoint || rawMountPoint },
       findings: [
         {
           severity: 'crit',
           title: '危险或非法的挂载目录',
-          detail: `挂载点 "${mountPoint}" 必须是安全绝对路径且不能覆盖系统目录 (/, /boot, /etc, /usr 等)`,
+          detail: `挂载点 "${rawMountPoint}" (规范化: "${mountPoint || rawMountPoint}") 必须是安全绝对路径且不能覆盖系统目录 (/, /boot, /etc, /usr 等)`,
         },
       ],
       nextSteps: [],
@@ -626,6 +712,31 @@ export async function runSysDisk(
     };
   }
 
+  // Target mountpoint / fstab collision guard before formatting or mutating anything
+  const collision = await detectMountCollision(mountPoint, devicePath, devices, fstabPath);
+  if (collision) {
+    return {
+      title: '磁盘格式化与挂载 (sys disk mount)',
+      summary: `挂载点冲突: ${collision.reason}`,
+      data: {
+        devices,
+        safeMountable,
+        dfOutput,
+        lsblkMode,
+        mountPoint,
+        collisionSource: collision.source,
+      },
+      findings: [
+        {
+          severity: 'crit',
+          title: '挂载目标冲突，已阻止格式化',
+          detail: collision.reason,
+        },
+      ],
+      nextSteps: [{ label: '查看当前磁盘与挂载清单', command: 'ant-eyes sys disk' }],
+    };
+  }
+
   const mkfsCmd = buildMkfsCommand(fsType, devicePath);
   const previewFstabLine = `UUID=<blkid-uuid> ${mountPoint} ${fsType} defaults,nofail 0 2`;
   const plannedBackupPath = await backupFile(fstabPath, true);
@@ -637,10 +748,11 @@ export async function runSysDisk(
     `append "${previewFstabLine}" >> ${fstabPath}`,
     'mount -a',
   ];
+  const plannedCommandText = plannedCommands.join(' ; ');
 
   const approved = await checkWriteConsent(
     opts,
-    `警告：即将格式化 ${devicePath} 为 ${fsType} 并挂载到 ${mountPoint} (将备份 ${fstabPath} 并写入 UUID 挂载项)。确认执行?`,
+    `警告：即将格式化 ${devicePath} 为 ${fsType} 并挂载到 ${mountPoint}。\n拟执行命令:\n${plannedCommands.map((c) => `  ${c}`).join('\n')}\n确认执行?`,
   );
   if (!approved) {
     return {
@@ -652,13 +764,14 @@ export async function runSysDisk(
         dfOutput,
         lsblkMode,
         cancelled: true,
+        plannedCommand: plannedCommandText,
         plannedCommands,
       },
       findings: [
         {
           severity: 'warn',
           title: '已取消磁盘格式化与挂载',
-          detail: `未改动 ${devicePath} 或 ${fstabPath}`,
+          detail: `未改动 ${devicePath} 或 ${fstabPath}；拟执行命令: ${plannedCommandText}`,
         },
       ],
       nextSteps: [],
@@ -685,13 +798,14 @@ export async function runSysDisk(
         fstabPath,
         backupPath: plannedBackupPath,
         fstabLine: previewFstabLine,
+        plannedCommand: plannedCommandText,
         plannedCommands,
       },
       findings: [
         {
           severity: 'ok',
           title: '磁盘格式化与挂载演练就绪',
-          detail: `拟备份 ${fstabPath} -> ${plannedBackupPath}，拟写入: ${previewFstabLine}`,
+          detail: `拟备份 ${fstabPath} -> ${plannedBackupPath}，拟写入: ${previewFstabLine}；拟执行命令: ${plannedCommandText}`,
         },
       ],
       nextSteps: [],
@@ -738,16 +852,18 @@ export async function runSysDisk(
     env: cEnv,
   });
   const uuid = blkidRes.stdout.trim();
-  if (blkidRes.code !== 0 || !uuid) {
+  if (blkidRes.code !== 0 || !uuid || !UUID_RE.test(uuid)) {
     return {
       title: '磁盘格式化与挂载 (sys disk mount)',
-      summary: `无法获取 ${devicePath} 的 UUID`,
-      data: { devices, safeMountable, dfOutput, lsblkMode, stderr: blkidRes.stderr },
+      summary: `无法获取有效的设备 UUID (${devicePath})`,
+      data: { devices, safeMountable, dfOutput, lsblkMode, blkidStdout: blkidRes.stdout, stderr: blkidRes.stderr },
       findings: [
         {
           severity: 'crit',
-          title: '获取磁盘 UUID 失败',
-          detail: blkidRes.stderr.trim() || `blkid 未返回 ${devicePath} 的有效 UUID`,
+          title: '获取或校验磁盘 UUID 失败',
+          detail:
+            blkidRes.stderr.trim() ||
+            `blkid 返回非预期 UUID "${uuid}" (${devicePath})，已中止写入 ${fstabPath}`,
         },
       ],
       nextSteps: [],
@@ -762,9 +878,22 @@ export async function runSysDisk(
 
   const mountRes = await runner('mount', ['-a'], { timeoutMs: 10000 });
   if (mountRes.code !== 0) {
+    let rolledBack = false;
+    let rollbackDetail = '';
+    try {
+      await fs.copyFile(backupPath, fstabPath);
+      rolledBack = true;
+      rollbackDetail = `已自动从备份 ${backupPath} 恢复 ${fstabPath}`;
+    } catch (restoreErr) {
+      const msg = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
+      rollbackDetail = `自动恢复失败 (${msg})，请手动从 ${backupPath} 恢复 ${fstabPath}`;
+    }
+
     return {
       title: '磁盘格式化与挂载 (sys disk mount)',
-      summary: `已写入 ${fstabPath}，但执行 mount -a 失败`,
+      summary: rolledBack
+        ? `mount -a 失败，已自动回滚 ${fstabPath}`
+        : `mount -a 失败，请手动恢复 ${fstabPath}`,
       data: {
         devices,
         safeMountable,
@@ -777,18 +906,29 @@ export async function runSysDisk(
         fstabPath,
         backupPath,
         fstabLine,
+        rolledBack,
+        rollbackDetail,
         stderr: mountRes.stderr,
       },
       findings: [
         {
           severity: 'crit',
           title: 'mount -a 挂载验证失败',
-          detail: `${mountRes.stderr.trim() || `mount exited with code ${mountRes.code}`}；已备份原配置至 ${backupPath}`,
+          detail: `${mountRes.stderr.trim() || `mount exited with code ${mountRes.code}`}；${rollbackDetail}`,
         },
       ],
       nextSteps: [],
     };
   }
+
+  const executedCommands = [
+    `${mkfsCmd.bin} ${mkfsCmd.args.join(' ')}`,
+    `mkdir -p ${mountPoint}`,
+    `blkid -s UUID -o value ${devicePath}`,
+    `cp ${fstabPath} ${backupPath}`,
+    `append "${fstabLine}" >> ${fstabPath}`,
+    'mount -a',
+  ];
 
   return {
     title: '磁盘格式化与挂载 (sys disk mount)',
@@ -805,12 +945,13 @@ export async function runSysDisk(
       fstabPath,
       backupPath,
       fstabLine,
+      executedCommands,
     },
     findings: [
       {
         severity: 'ok',
         title: '磁盘格式化与持久化挂载完成',
-        detail: `已备份 ${fstabPath} -> ${backupPath}；写入 ${fstabLine} 并通过 mount -a 验证`,
+        detail: `已备份 ${fstabPath} -> ${backupPath}；写入 ${fstabLine} 并通过 mount -a 验证；执行命令: ${executedCommands.join(' ; ')}`,
       },
     ],
     nextSteps: [{ label: '查看最新磁盘挂载清单', command: 'ant-eyes sys disk' }],

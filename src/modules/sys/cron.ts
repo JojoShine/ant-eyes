@@ -456,21 +456,22 @@ export async function runSysCron(
     const { expr, command, description, newLine } = validatedAdd;
     const existingLines = rawCrontab ? rawCrontab.replace(/\r?\n$/, '').split(/\r?\n/) : [];
     const nextContent = [...existingLines, newLine].filter((l, i, arr) => !(i === 0 && l === '' && arr.length > 1)).join('\n');
+    const plannedCommand = `crontab ${buildCrontabArgs(['<temp-crontab-file>'], opts.user).join(' ')}`;
 
     const approved = await checkWriteConsent(
       opts,
-      `确认添加定时任务: "${newLine}" (${description})?`,
+      `确认执行 "${plannedCommand}" 添加定时任务: "${newLine}" (${description})?`,
     );
     if (!approved) {
       return {
         title: '添加定时任务 (sys cron add)',
         summary: '操作已取消 (未获确认)',
-        data: { action, cancelled: true, preview: newLine, description },
+        data: { action, cancelled: true, preview: newLine, description, plannedCommand },
         findings: [
           {
             severity: 'warn',
             title: '已取消添加定时任务',
-            detail: `待写入条目: ${newLine}`,
+            detail: `待写入条目: ${newLine}；拟执行命令: ${plannedCommand}`,
           },
         ],
         nextSteps: [],
@@ -516,7 +517,7 @@ export async function runSysCron(
         {
           severity: 'ok',
           title: dryRun ? '定时任务添加演练就绪' : '定时任务添加成功',
-          detail: `${newLine} (${description})`,
+          detail: `${newLine} (${description})；执行命令: ${writeRes.command}`,
         },
       ],
       nextSteps: [{ label: '查看最新定时任务列表', command: 'ant-eyes sys cron' }],
@@ -551,21 +552,22 @@ export async function runSysCron(
     remainingLines.pop();
   }
   const nextContent = remainingLines.join('\n');
+  const plannedCommand = `crontab ${buildCrontabArgs(['<temp-crontab-file>'], opts.user).join(' ')}`;
 
   const approved = await checkWriteConsent(
     opts,
-    `确认删除编号 #${deleteIndex} 定时任务: "${targetMeta.entry.raw}"?`,
+    `确认执行 "${plannedCommand}" 删除编号 #${deleteIndex} 定时任务: "${targetMeta.entry.raw}"?`,
   );
   if (!approved) {
     return {
       title: '删除定时任务 (sys cron delete)',
       summary: '操作已取消 (未获确认)',
-      data: { action, cancelled: true, target: targetMeta.entry, preview: nextContent },
+      data: { action, cancelled: true, target: targetMeta.entry, preview: nextContent, plannedCommand },
       findings: [
         {
           severity: 'warn',
           title: '已取消删除定时任务',
-          detail: `保留任务 #${deleteIndex}: ${targetMeta.entry.raw}`,
+          detail: `保留任务 #${deleteIndex}: ${targetMeta.entry.raw}；拟执行命令: ${plannedCommand}`,
         },
       ],
       nextSteps: [],
@@ -611,7 +613,7 @@ export async function runSysCron(
       {
         severity: 'ok',
         title: dryRun ? '定时任务删除演练就绪' : '定时任务删除成功',
-        detail: `已移除 #${deleteIndex}: ${targetMeta.entry.raw}`,
+        detail: `已移除 #${deleteIndex}: ${targetMeta.entry.raw}；执行命令: ${writeRes.command}`,
       },
     ],
     nextSteps: [{ label: '查看剩余定时任务', command: 'ant-eyes sys cron' }],

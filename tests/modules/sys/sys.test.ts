@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { CommandRunner, ExecResult } from '../../../src/core/types.js';
 import type { PlatformInfo } from '../../../src/core/platform.js';
+import { renderModuleResult } from '../../../src/core/ui.js';
 import {
   parseMeminfo,
   parseDfOutput,
@@ -774,6 +775,321 @@ describe('sys cross-platform & edge cases', () => {
       confirm: async () => false,
     });
     expect(declinedTz.findings.some((f) => f.severity === 'warn')).toBe(true);
+  });
+});
+
+describe('sys fix round 1 review coverage', () => {
+  it('canonicalizes mountPoint to block /boot/, //, and /etc/. against PROTECTED_MOUNTPOINTS and normalizes buildFstabLine', async () => {
+    expect(buildFstabLine('u1', '/data/', 'ext4')).toBe('UUID=u1 /data ext4 defaults,nofail 0 2');
+
+    const dir = await makeTempDir();
+    const fstabPath = path.join(dir, 'fstab');
+    await fs.writeFile(fstabPath, 'UUID=root-uuid / ext4 defaults 0 1\n', 'utf8');
+
+    const lsblkJson = JSON.stringify({
+      blockdevices: [
+        {
+          name: 'sda',
+          size: '50G',
+          type: 'disk',
+          children: [{ name: 'sda1', size: '50G', type: 'part', fstype: 'ext4', mountpoint: '/' }],
+        },
+        { name: 'sdb', size: '100G', type: 'disk', fstype: null, mountpoint: null },
+      ],
+    });
+
+    const ran: string[] = [];
+    const runner: CommandRunner = async (bin, args) => {
+      ran.push(`${bin} ${args.join(' ')}`);
+      if (bin === 'lsblk' && args.includes('-J')) {
+        return makeExecResult({ stdout: lsblkJson });
+      }
+      return makeExecResult({ stdout: '' });
+    };
+
+    for (const badMount of ['/boot/', '//', '/etc/.']) {
+      const res = await runSysDisk({
+        action: 'mount',
+        device: '/dev/sdb',
+        mountPoint: badMount,
+        fsType: 'ext4',
+        fstabPath,
+        yes: true,
+        runner,
+      });
+      expect(res.findings.some((f) => f.severity === 'crit')).toBe(true);
+    }
+    expect(ran.some((c) => c.startsWith('mkfs.'))).toBe(false);
+  });
+
+  it('blocks mountpoint/fstab collisions, handles invalid blkid UUID cleanly, and rolls back fstab when mount -a fails', async () => {
+    const dir = await makeTempDir();
+    const fstabPath = path.join(dir, 'fstab');
+    const originalFstab = 'UUID=root-uuid / ext4 defaults 0 1\nUUID=data-uuid /existing ext4 defaults 0 2\n';
+    await fs.writeFile(fstabPath, originalFstab, 'utf8');
+
+    const lsblkJson = JSON.stringify({
+      blockdevices: [
+        {
+          name: 'sda',
+          size: '50G',
+          type: 'disk',
+          children: [{ name: 'sda1', size: '50G', type: 'part', fstype: 'ext4', mountpoint: '/' }],
+        },
+        {
+          name: 'sdc',
+          size: '50G',
+          type: 'disk',
+          children: [{ name: 'sdc1', size: '50G', type: 'part', fstype: 'ext4', mountpoint: '/mounted-dir' }],
+        },
+        { name: 'sdb', size: '100G', type: 'disk', fstype: null, mountpoint: null },
+      ],
+    });
+
+    const mkfsCalls: string[] = [];
+    const mountedConflict = await runSysDisk({
+      action: 'mount',
+      device: '/dev/sdb',
+      mountPoint: '/mounted-dir/',
+      fsType: 'ext4',
+      fstabPath,
+      yes: true,
+      runner: async (bin, args) => {
+        if (bin.startsWith('mkfs.')) mkfsCalls.push(bin);
+        if (bin === 'lsblk' && args.includes('-J')) return makeExecResult({ stdout: lsblkJson });
+        return makeExecResult({ stdout: '' });
+      },
+    });
+    expect(mountedConflict.findings.some((f) => f.severity === 'crit')).toBe(true);
+    expect(mkfsCalls).toHaveLength(0);
+
+    const fstabConflict = await runSysDisk({
+      action: 'mount',
+      device: '/dev/sdb',
+      mountPoint: '/existing',
+      fsType: 'ext4',
+      fstabPath,
+      yes: true,
+      runner: async (bin, args) => {
+        if (bin.startsWith('mkfs.')) mkfsCalls.push(bin);
+        if (bin === 'lsblk' && args.includes('-J')) return makeExecResult({ stdout: lsblkJson });
+        return makeExecResult({ stdout: '' });
+      },
+    });
+    expect(fstabConflict.findings.some((f) => f.severity === 'crit')).toBe(true);
+    expect(mkfsCalls).toHaveLength(0);
+
+    // Unexpected blkid output returns structured crit result without throwing
+    const badBlkid = await runSysDisk({
+      action: 'mount',
+      device: '/dev/sdb',
+      mountPoint: '/data',
+      fsType: 'ext4',
+      fstabPath,
+      yes: true,
+      runner: async (bin, args) => {
+        if (bin === 'lsblk' && args.includes('-J')) return makeExecResult({ stdout: lsblkJson });
+        if (bin === 'blkid') return makeExecResult({ stdout: 'bad uuid with spaces\n' });
+        return makeExecResult({ stdout: '' });
+      },
+    });
+    expect(badBlkid.findings.some((f) => f.severity === 'crit')).toBe(true);
+    expect(await fs.readFile(fstabPath, 'utf8')).toBe(originalFstab);
+
+    // mount -a failure rolls fstab back to original content using backupPath
+    const mountFail = await runSysDisk({
+      action: 'mount',
+      device: '/dev/sdb',
+      mountPoint: '/data',
+      fsType: 'ext4',
+      fstabPath,
+      yes: true,
+      runner: async (bin, args) => {
+        if (bin === 'lsblk' && args.includes('-J')) return makeExecResult({ stdout: lsblkJson });
+        if (bin === 'blkid') return makeExecResult({ stdout: 'good-uuid-999\n' });
+        if (bin === 'mount' && args.includes('-a')) {
+          return makeExecResult({ code: 32, stderr: 'mount: /data: wrong fs type' });
+        }
+        return makeExecResult({ stdout: '' });
+      },
+    });
+    expect(mountFail.findings.some((f) => f.severity === 'crit')).toBe(true);
+    expect(mountFail.data.rolledBack).toBe(true);
+    expect(await fs.readFile(fstabPath, 'utf8')).toBe(originalFstab);
+  });
+
+  it('surfaces native command previews in confirm prompts, findings detail, and cancelled data for disk and cron', async () => {
+    const dir = await makeTempDir();
+    const fstabPath = path.join(dir, 'fstab');
+    await fs.writeFile(fstabPath, 'UUID=root-uuid / ext4 defaults 0 1\n', 'utf8');
+
+    const lsblkJson = JSON.stringify({
+      blockdevices: [
+        {
+          name: 'sda',
+          size: '50G',
+          type: 'disk',
+          children: [{ name: 'sda1', size: '50G', type: 'part', fstype: 'ext4', mountpoint: '/' }],
+        },
+        { name: 'sdb', size: '100G', type: 'disk', fstype: null, mountpoint: null },
+      ],
+    });
+
+    const diskPrompts: string[] = [];
+    const diskCancelled = await runSysDisk({
+      action: 'mount',
+      device: '/dev/sdb',
+      mountPoint: '/data',
+      fsType: 'ext4',
+      fstabPath,
+      confirm: async (msg) => {
+        diskPrompts.push(msg);
+        return false;
+      },
+      runner: async (bin, args) => {
+        if (bin === 'lsblk' && args.includes('-J')) return makeExecResult({ stdout: lsblkJson });
+        return makeExecResult({ stdout: '' });
+      },
+    });
+    expect(diskPrompts[0]).toContain('mkfs.ext4 -F /dev/sdb');
+    expect(diskPrompts[0]).toContain('mkdir -p /data');
+    expect(diskPrompts[0]).toContain('blkid -s UUID -o value /dev/sdb');
+    expect(diskPrompts[0]).toContain('cp ');
+    expect(diskPrompts[0]).toContain('mount -a');
+    expect(String(diskCancelled.data.plannedCommand)).toContain('mkfs.ext4 -F /dev/sdb');
+    const renderedDiskCancelled = renderModuleResult(diskCancelled, { noColor: true });
+    expect(renderedDiskCancelled).toContain('mkfs.ext4 -F /dev/sdb');
+    expect(renderedDiskCancelled).toContain('mount -a');
+
+    const diskDry = await runSysDisk({
+      action: 'mount',
+      device: '/dev/sdb',
+      mountPoint: '/data',
+      fsType: 'ext4',
+      fstabPath,
+      dryRun: true,
+      runner: async (bin, args) => {
+        if (bin === 'lsblk' && args.includes('-J')) return makeExecResult({ stdout: lsblkJson });
+        return makeExecResult({ stdout: '' });
+      },
+    });
+    const renderedDiskDry = renderModuleResult(diskDry, { noColor: true });
+    expect(renderedDiskDry).toContain('mkfs.ext4 -F /dev/sdb');
+    expect(renderedDiskDry).toContain('mount -a');
+
+    const cronPrompts: string[] = [];
+    const cronCancelled = await runSysCron({
+      action: 'add',
+      expr: '0 2 * * *',
+      command: '/opt/backup.sh',
+      confirm: async (msg) => {
+        cronPrompts.push(msg);
+        return false;
+      },
+      runner: async () => makeExecResult({ stdout: '' }),
+    });
+    expect(cronPrompts[0]).toContain('crontab <temp-crontab-file>');
+    expect(cronCancelled.data).toMatchObject({ plannedCommand: 'crontab <temp-crontab-file>' });
+    expect(renderModuleResult(cronCancelled, { noColor: true })).toContain('crontab <temp-crontab-file>');
+  });
+
+  it('tracks applied/planned timezone actions across all combined setTimezone + syncNow exit paths', async () => {
+    const runner: CommandRunner = async (bin, args, opts) => {
+      if (bin === 'timedatectl') {
+        return makeExecResult({ command: `${bin} ${args.join(' ')}`, dryRun: Boolean(opts?.dryRun) });
+      }
+      if (bin === 'chronyc') {
+        return makeExecResult({ code: 1, stderr: '506 Cannot talk to daemon', command: 'chronyc makestep' });
+      }
+      return makeExecResult({ code: 1, stderr: 'repo error' });
+    };
+
+    // 1. dryRun combined
+    const dryCombined = await runSysTime({
+      setTimezone: 'Asia/Shanghai',
+      syncNow: true,
+      dryRun: true,
+      commandExistsFn: async (bin) => bin === 'chronyc',
+      runner,
+    });
+    expect(dryCombined.summary).toContain('Asia/Shanghai');
+    expect(dryCombined.data).toMatchObject({
+      setTimezone: 'Asia/Shanghai',
+      timezoneResult: { timezone: 'Asia/Shanghai', status: 'planned' },
+      executedCommands: ['timedatectl set-timezone Asia/Shanghai', 'chronyc makestep'],
+    });
+
+    // 2. offline-needed after timezone applied
+    const offlineCombined = await runSysTime({
+      setTimezone: 'Asia/Shanghai',
+      syncNow: true,
+      yes: true,
+      commandExistsFn: async () => false,
+      platform: { ...samplePlatform, pkgManager: 'none' },
+      runner,
+    });
+    expect(offlineCombined.summary).toContain('已设置时区为 Asia/Shanghai');
+    expect(offlineCombined.data).toMatchObject({
+      setTimezone: 'Asia/Shanghai',
+      timezoneResult: { timezone: 'Asia/Shanghai', status: 'applied' },
+    });
+    expect(offlineCombined.findings.some((f) => f.severity === 'ok' && f.title.includes('时区切换成功'))).toBe(true);
+    expect(offlineCombined.findings.some((f) => f.severity === 'warn')).toBe(true);
+
+    // 3. declined ensureCommand install after timezone applied (first confirm for tz=true, second for chrony=false)
+    let confirmStep = 0;
+    const declinedEnsureCombined = await runSysTime({
+      setTimezone: 'Asia/Shanghai',
+      syncNow: true,
+      commandExistsFn: async () => false,
+      platform: samplePlatform,
+      confirm: async () => {
+        confirmStep++;
+        return confirmStep === 1;
+      },
+      runner: async (bin, args) => {
+        if (bin === 'timedatectl') return makeExecResult({ command: `${bin} ${args.join(' ')}` });
+        if (bin === 'apt-get' && args.includes('update')) return makeExecResult({ code: 0 });
+        return makeExecResult({ code: 1 });
+      },
+    });
+    expect(declinedEnsureCombined.summary).toContain('已设置时区为 Asia/Shanghai');
+    expect(declinedEnsureCombined.data).toMatchObject({
+      timezoneResult: { timezone: 'Asia/Shanghai', status: 'applied' },
+    });
+
+    // 4. declined sync consent after timezone applied
+    let syncConfirmStep = 0;
+    const declinedSyncCombined = await runSysTime({
+      setTimezone: 'UTC',
+      syncNow: true,
+      commandExistsFn: async (bin) => bin === 'chronyc',
+      confirm: async () => {
+        syncConfirmStep++;
+        return syncConfirmStep === 1;
+      },
+      runner,
+    });
+    expect(declinedSyncCombined.summary).toContain('已设置时区为 UTC');
+    expect(declinedSyncCombined.data).toMatchObject({
+      cancelled: true,
+      timezoneResult: { timezone: 'UTC', status: 'applied' },
+    });
+
+    // 5. sync execution failure after timezone applied
+    const failSyncCombined = await runSysTime({
+      setTimezone: 'Asia/Shanghai',
+      syncNow: true,
+      yes: true,
+      commandExistsFn: async (bin) => bin === 'chronyc',
+      runner,
+    });
+    expect(failSyncCombined.summary).toContain('已设置时区为 Asia/Shanghai');
+    expect(failSyncCombined.data).toMatchObject({
+      timezoneResult: { timezone: 'Asia/Shanghai', status: 'applied' },
+    });
+    expect(failSyncCombined.findings.some((f) => f.severity === 'ok' && f.title.includes('时区切换成功'))).toBe(true);
+    expect(failSyncCombined.findings.some((f) => f.severity === 'warn' && f.title.includes('时间同步失败'))).toBe(true);
   });
 });
 

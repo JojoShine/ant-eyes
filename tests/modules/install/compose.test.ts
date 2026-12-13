@@ -55,8 +55,9 @@ async function findFreeEphemeralPort(host = '127.0.0.1'): Promise<number> {
 }
 
 async function findTwoFreeConsecutivePorts(host = '127.0.0.1'): Promise<[number, number]> {
-  for (let attempt = 0; attempt < 25; attempt++) {
-    const base = await findFreeEphemeralPort(host);
+  const startPort = 20000 + Math.floor(Math.random() * 25000);
+  for (let offset = 0; offset < 500; offset += 2) {
+    const base = startPort + offset;
     if (base < 65000 && (await isPortAvailable(base, host)) && (await isPortAvailable(base + 1, host))) {
       return [base, base + 1];
     }

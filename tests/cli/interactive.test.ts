@@ -139,11 +139,28 @@ describe('interactive home and group menus', () => {
     expect(mockOutro).toHaveBeenCalledTimes(1);
   });
 
-  it('handles unpopulated group menu (e.g. install) gracefully without crashing', async () => {
+  it('handles unpopulated group menu gracefully without crashing', async () => {
     const { startInteractiveGroup } = await import('../../src/interactive.js');
 
-    await startInteractiveGroup('install', { noColor: true });
+    await startInteractiveGroup('unpopulated' as never, { noColor: true });
     expect(mockNote).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders [只读]/[修改] badges for install submenu commands (ls, manage, 8 middlewares) and exits cleanly on cancel', async () => {
+    const { startInteractiveGroup } = await import('../../src/interactive.js');
+    mockSelect.mockResolvedValueOnce(CANCEL_SYM);
+
+    await startInteractiveGroup('install', { noColor: true });
+    expect(mockSelect).toHaveBeenCalledTimes(1);
+    const installMenuArg = mockSelect.mock.calls[0][0] as {
+      options: { value: string; label: string }[];
+    };
+    const labels = installMenuArg.options.map((o) => o.label);
+    expect(labels.some((l) => l.includes('ls') && l.includes('[只读]'))).toBe(true);
+    expect(labels.some((l) => l.includes('manage') && l.includes('[修改]'))).toBe(true);
+    for (const svc of ['redis', 'postgresql', 'mysql', 'mongodb', 'minio', 'rustfs', 'kafka', 'rabbitmq']) {
+      expect(labels.some((l) => l.includes(svc) && l.includes('[修改]'))).toBe(true);
+    }
   });
 
   it('renders [修改] badges for sec submenu commands (fw, rich, whitelist, acl, cert) and exits cleanly on cancel', async () => {

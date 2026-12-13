@@ -42,6 +42,42 @@ export function extractGlobalOptions(raw: Record<string, unknown>): GlobalOption
   };
 }
 
+function attachGlobalOptions(cmd: Command, hideFromHelp = false): Command {
+  const defs = [
+    new Option('--json', '以 JSON 格式输出结构化诊断结果'),
+    new Option('--dry-run', '演练模式：仅预览拟执行命令与配置变更，不修改系统'),
+    new Option('-y, --yes', '跳过非高危操作的交互确认 (高危防锁死校验仍强制生效)'),
+    new Option('--auto-install', '缺少依赖命令且软件源可用时自动按需安装'),
+    new Option('--no-color', '关闭终端颜色输出'),
+  ];
+  for (const opt of defs) {
+    if (hideFromHelp) {
+      opt.hideHelp();
+    }
+    cmd.addOption(opt);
+  }
+  return cmd;
+}
+
+function collectMergedOptions(cmdInstance: Command): Record<string, unknown> {
+  const chain: Command[] = [];
+  let cur: Command | null = cmdInstance;
+  while (cur) {
+    chain.unshift(cur);
+    cur = cur.parent;
+  }
+  const merged: Record<string, unknown> = {};
+  for (const node of chain) {
+    for (const [key, val] of Object.entries(node.opts())) {
+      const src = node.getOptionValueSource(key);
+      if (src !== 'default' || !(key in merged)) {
+        merged[key] = val;
+      }
+    }
+  }
+  return merged;
+}
+
 function registerCommandEntry(
   parent: Command,
   entry: RegistryCommand,
@@ -49,9 +85,12 @@ function registerCommandEntry(
   writeOut: (text: string) => void,
 ): void {
   const badge = entry.mode === 'read' ? '只读' : '修改';
-  const sub = parent
-    .command(entry.name)
-    .description(`[${badge}] ${entry.title} — ${entry.description}`);
+  const sub = attachGlobalOptions(
+    parent
+      .command(entry.name)
+      .description(`[${badge}] ${entry.title} — ${entry.description}`),
+    true,
+  );
 
   for (const arg of entry.arguments ?? []) {
     sub.argument(arg.syntax, arg.description);
@@ -70,15 +109,11 @@ function registerCommandEntry(
 
   sub.action(async (...actionArgs: unknown[]) => {
     const cmdInstance = actionArgs[actionArgs.length - 1] as Command;
-    const localOpts = (actionArgs[actionArgs.length - 2] ?? {}) as Record<string, unknown>;
     const positionalArgs = actionArgs
       .slice(0, -2)
       .filter((val): val is string => typeof val === 'string' && val.length > 0);
 
-    const mergedRaw: Record<string, unknown> = {
-      ...cmdInstance.optsWithGlobals(),
-      ...localOpts,
-    };
+    const mergedRaw = collectMergedOptions(cmdInstance);
     const globalOpts = extractGlobalOptions(mergedRaw);
 
     const confirmFn =
@@ -121,17 +156,14 @@ export function buildProgram(deps: CliDeps = {}): Command {
   const onInteractiveHome = deps.onInteractiveHome ?? startInteractiveHome;
   const onInteractiveGroup = deps.onInteractiveGroup ?? startInteractiveGroup;
 
-  const program = new Command();
-  program
-    .name('ant-eyes')
-    .version('4.0.0', '-V, --version', '显示版本号')
-    .description('零常驻、纯命令行 Linux 服务器排错、安全运维与单机中间件部署工具')
-    .helpOption('-h, --help', '显示帮助信息')
-    .option('--json', '以 JSON 格式输出结构化诊断结果')
-    .option('--dry-run', '演练模式：仅预览拟执行命令与配置变更，不修改系统')
-    .option('-y, --yes', '跳过非高危操作的交互确认 (高危防锁死校验仍强制生效)')
-    .option('--auto-install', '缺少依赖命令且软件源可用时自动按需安装')
-    .option('--no-color', '关闭终端颜色输出');
+  const program = attachGlobalOptions(
+    new Command()
+      .name('ant-eyes')
+      .enablePositionalOptions()
+      .version('4.0.0', '-V, --version', '显示版本号')
+      .description('零常驻、纯命令行 Linux 服务器排错、安全运维与单机中间件部署工具')
+      .helpOption('-h, --help', '显示帮助信息'),
+  );
 
   if (deps.writeOut || deps.writeErr) {
     const outWriter = deps.writeOut ?? ((s: string) => console.log(s));
@@ -143,7 +175,7 @@ export function buildProgram(deps: CliDeps = {}): Command {
   }
 
   program.action(async (_opts, cmd: Command) => {
-    const globalOpts = extractGlobalOptions(cmd.optsWithGlobals());
+    const globalOpts = extractGlobalOptions(collectMergedOptions(cmd));
     if (!isTTY()) {
       writeOut(
         `当前为非交互式终端 (non-TTY)，请直接指定子命令或使用 --help 查看帮助。\n\n${program.helpInformation()}`,
@@ -154,9 +186,12 @@ export function buildProgram(deps: CliDeps = {}): Command {
   });
 
   for (const group of TOP_GROUPS) {
-    const groupCmd = program
-      .command(group.id)
-      .description(`${group.title} — ${group.description}`);
+    const groupCmd = attachGlobalOptions(
+      program
+        .command(group.id)
+        .description(`${group.title} — ${group.description}`),
+      true,
+    );
 
     const entries = getCommandsByGroup(group.id);
     for (const entry of entries) {
@@ -164,7 +199,7 @@ export function buildProgram(deps: CliDeps = {}): Command {
     }
 
     groupCmd.action(async (_opts, cmd: Command) => {
-      const globalOpts = extractGlobalOptions(cmd.optsWithGlobals());
+      const globalOpts = extractGlobalOptions(collectMergedOptions(cmd));
       if (!isTTY()) {
         writeOut(cmd.helpInformation());
         return;

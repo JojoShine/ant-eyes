@@ -69,6 +69,18 @@ import {
   runOpsThreat,
   type ThreatSnapshot,
 } from './modules/ops/threat.js';
+import {
+  COMPOSE_SERVICES,
+  COMPOSE_SERVICE_NAMES,
+  type ComposeServiceName,
+} from './modules/install/compose/templates.js';
+import {
+  runInstallCompose,
+  runInstallLs,
+  runInstallManage,
+  type ComposeInstanceSummary,
+  type ComposeManageAction,
+} from './modules/install/compose/engine.js';
 
 /** Metadata for one of the 5 top-level navigation groups. */
 export interface TopGroupMeta {
@@ -968,6 +980,127 @@ function formatOpsThreatTable(result: ModuleResult<unknown>, opts: GlobalOptions
   return sections.join('\n\n');
 }
 
+function formatInstallLsTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
+  const data = result.data as { instances?: ComposeInstanceSummary[] } | undefined;
+  if (!data || !Array.isArray(data.instances) || data.instances.length === 0) {
+    return '';
+  }
+  return renderTable(
+    ['实例名', '镜像:版本', '状态', '健康', '端口映射', '内存上限', '目录'],
+    data.instances.map((inst) => [
+      inst.instance,
+      inst.image || '-',
+      inst.status,
+      inst.health,
+      inst.ports.join(', ') || '-',
+      inst.memLimit || '-',
+      inst.dir,
+    ]),
+    { noColor: opts.noColor },
+  );
+}
+
+function formatInstallComposeTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
+  const data = result.data as
+    | {
+        service?: string;
+        instanceName?: string;
+        imageRef?: string;
+        port?: number;
+        secondaryPort?: number;
+        bindHost?: string;
+        memLimit?: string;
+        dir?: string;
+        passwordLocation?: string;
+        dryRun?: boolean;
+        healthStatus?: string;
+      }
+    | undefined;
+  if (!data || typeof data.service !== 'string' || typeof data.imageRef !== 'string') {
+    return '';
+  }
+  const portsText =
+    data.secondaryPort !== undefined
+      ? `${data.bindHost ?? '127.0.0.1'}:${data.port}, ${data.bindHost ?? '127.0.0.1'}:${data.secondaryPort}`
+      : `${data.bindHost ?? '127.0.0.1'}:${data.port ?? '-'}`;
+  return renderTable(
+    ['配置项', '值'],
+    [
+      ['中间件', data.service],
+      ['实例名', data.instanceName ?? '-'],
+      ['镜像版本', data.imageRef],
+      ['端口映射', portsText],
+      ['内存上限', data.memLimit ?? '-'],
+      ['安装目录', data.dir ?? '-'],
+      ['凭据位置 (.env 0600)', data.passwordLocation ?? '-'],
+      ['模式/状态', data.dryRun ? 'DRY-RUN 演练' : data.healthStatus ?? 'deployed'],
+    ],
+    { noColor: opts.noColor },
+  );
+}
+
+function createComposeCommandEntry(service: ComposeServiceName): RegistryCommand {
+  const meta = COMPOSE_SERVICES[service];
+  const options: CliOptionDef[] = [
+    {
+      flags: '--version <ver>',
+      description: `镜像版本 Tag (推荐: ${meta.recommendedVersions.join(' | ')}，默认 ${meta.defaultVersion})`,
+    },
+    {
+      flags: '--port <n>',
+      description: `宿主机映射端口 (默认 ${meta.defaultPort}${meta.secondaryPort ? `，管理端口 ${meta.secondaryPort}` : ''})`,
+    },
+    {
+      flags: '--dir <path>',
+      description: `实例安装目录 (默认 /opt/ant-eyes/services/${service}-<port>)`,
+    },
+    {
+      flags: '--registry-prefix <prefix>',
+      description: '可选自定义镜像仓库前缀 (如 registry.cn-hangzhou.aliyuncs.com/ns)',
+    },
+    {
+      flags: '--bind-host <ip>',
+      description: '宿主机绑定 IP (默认 127.0.0.1，可选 0.0.0.0)',
+    },
+    {
+      flags: '--mem-limit <limit>',
+      description: `容器内存上限 (默认 ${meta.defaultMemLimit}，如 512m / 1g)`,
+    },
+  ];
+
+  if (service === 'kafka') {
+    options.push({
+      flags: '--advertised-host <host>',
+      description: 'Kafka 对外宣告地址 ADVERTISED_HOST (默认 127.0.0.1)',
+    });
+  }
+
+  return {
+    id: `install.${service}`,
+    group: 'install',
+    name: service,
+    title: `部署 ${meta.title}`,
+    description: meta.description,
+    mode: 'write',
+    command: `ant-eyes install ${service}`,
+    options,
+    run: (opts) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      return runInstallCompose(service, {
+        ...opts,
+        version: strOpt(raw.version),
+        port: parseNumOpt(raw.port),
+        dir: strOpt(raw.dir),
+        registryPrefix: strOpt(raw.registryPrefix),
+        bindHost: strOpt(raw.bindHost),
+        memLimit: strOpt(raw.memLimit),
+        advertisedHost: strOpt(raw.advertisedHost),
+      });
+    },
+    formatTable: formatInstallComposeTable,
+  };
+}
+
 /**
  * Unified command registry shared across CLI subcommands, interactive panels, and guide playbooks.
  * Modules are wired incrementally and stub-free.
@@ -1449,6 +1582,57 @@ export const COMMANDS: RegistryCommand[] = [
     run: (opts) => runOpsThreat(opts),
     formatTable: formatOpsThreatTable,
   },
+  {
+    id: 'install.ls',
+    group: 'install',
+    name: 'ls',
+    title: '已部署中间件实例清单',
+    description: '扫描 /opt/ant-eyes/services/ 并汇总 Compose 实例版本、端口与运行健康状态',
+    mode: 'read',
+    command: 'ant-eyes install ls',
+    options: [
+      { flags: '--dir <root>', description: '服务部署根目录 (默认 /opt/ant-eyes/services)' },
+    ],
+    run: (opts) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      return runInstallLs({
+        ...opts,
+        servicesRoot: strOpt(raw.dir),
+      });
+    },
+    formatTable: formatInstallLsTable,
+  },
+  {
+    id: 'install.manage',
+    group: 'install',
+    name: 'manage',
+    title: '中间件实例启停与日志',
+    description: '对已部署的 Compose 实例执行 up / down / restart / logs 管理操作',
+    mode: 'write',
+    command: 'ant-eyes install manage',
+    arguments: [
+      { syntax: '[instance]', description: '中间件实例目录名 (如 redis-6379，可通过 install ls 查看)' },
+    ],
+    options: [
+      {
+        flags: '--action <action>',
+        description: '操作类型 (up | down | restart | logs)',
+        choices: ['up', 'down', 'restart', 'logs'],
+      },
+      { flags: '--dir <root>', description: '服务部署根目录 (默认 /opt/ant-eyes/services)' },
+      { flags: '--tail <lines>', description: '日志末尾行数 (配合 --action logs，默认 100)' },
+    ],
+    run: (opts, ...args) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      return runInstallManage(strOpt(args[0]), {
+        ...opts,
+        action: strOpt(raw.action) as ComposeManageAction | undefined,
+        servicesRoot: strOpt(raw.dir),
+        tail: parseNumOpt(raw.tail),
+      });
+    },
+  },
+  ...COMPOSE_SERVICE_NAMES.map(createComposeCommandEntry),
 ];
 
 /** Return all registered commands belonging to a top-level functional group. */

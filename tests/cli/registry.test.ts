@@ -356,6 +356,42 @@ describe('CLI program builder and dispatch', () => {
     );
     fwSpy.mockRestore();
 
+    const installCmds = getCommandsByGroup('install');
+    expect(installCmds.map((c) => c.id)).toEqual([
+      'install.ls',
+      'install.manage',
+      'install.redis',
+      'install.postgresql',
+      'install.mysql',
+      'install.mongodb',
+      'install.minio',
+      'install.rustfs',
+      'install.kafka',
+      'install.rabbitmq',
+    ]);
+    const redisEntry = findCommandById('install.redis')!;
+    const redisSpy = vi.spyOn(redisEntry, 'run').mockResolvedValue({
+      title: 'mock',
+      summary: 'mock',
+      data: {},
+      findings: [],
+      nextSteps: [],
+    });
+    const redisCode = await runCli(
+      ['node', 'ant-eyes', '--no-color', 'install', 'redis', '--version', '7.2-alpine', '--port', '16379', '--dry-run'],
+      { writeOut: () => {}, writeErr: () => {} },
+    );
+    expect(redisCode).toBe(0);
+    expect(redisSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        version: '7.2-alpine',
+        port: '16379',
+        dryRun: true,
+        noColor: true,
+      }),
+    );
+    redisSpy.mockRestore();
+
     // Verify formatSecFwTable does NOT emit bogus status table on write dry-run or cancellation
     const dryOut = formatCommandOutput(
       fwEntry,

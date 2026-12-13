@@ -12,7 +12,14 @@ import {
   text,
 } from '@clack/prompts';
 import { runCommand } from './core/exec.js';
-import { validateCronExpr, validateIpOrCidr, validatePortSpec, validateSafePath } from './core/guard.js';
+import {
+  validateCronExpr,
+  validateImageTag,
+  validateIpOrCidr,
+  validatePortSpec,
+  validateRegistryPrefix,
+  validateSafePath,
+} from './core/guard.js';
 import { detectPlatform } from './core/platform.js';
 import type { CommandGroup, GlobalOptions, ModuleResult, Severity } from './core/types.js';
 import {
@@ -38,6 +45,14 @@ import { runSecCert, type CertIssueMethod } from './modules/sec/cert.js';
 import { runOpsTraffic } from './modules/ops/traffic.js';
 import { discoverNginxLogPaths, runOpsNginxLog } from './modules/ops/nginx-log.js';
 import { runOpsIo } from './modules/ops/io.js';
+import { DEFAULT_SERVICES_ROOT, validateInstanceName } from './modules/install/common.js';
+import { COMPOSE_SERVICES, type ComposeServiceName } from './modules/install/compose/templates.js';
+import {
+  runInstallCompose,
+  runInstallLs,
+  runInstallManage,
+  type ComposeManageAction,
+} from './modules/install/compose/engine.js';
 
 /** Real-time host status snapshot displayed in the interactive top bar. */
 export interface HeaderSnapshot {
@@ -1248,11 +1263,229 @@ async function runInteractiveOpsIo(
   });
 }
 
+async function runInteractiveInstallManage(
+  globalOpts: GlobalOptions,
+  confirmFn: ((msg: string) => Promise<boolean>) | undefined,
+): Promise<ModuleResult<unknown> | null> {
+  const lsRes = await runInstallLs(globalOpts);
+  const instances = lsRes.data?.instances ?? [];
+  let selectedInstance = '';
+
+  if (instances.length > 0) {
+    const picked = await select({
+      message: '实例运维管理 (install manage) — 请选择要管理的中间件实例:',
+      options: [
+        ...instances.map((inst) => ({
+          value: inst.instance,
+          label: `${inst.instance} (${inst.image})`,
+          hint: `${inst.status}/${inst.health} | ${inst.ports.join(', ') || inst.dir}`,
+        })),
+        { value: '__manual__', label: '手动输入其他实例名称' },
+        { value: 'back', label: '← 返回上级菜单' },
+      ],
+    });
+    if (isCancel(picked) || picked === 'back') {
+      return null;
+    }
+    if (picked !== '__manual__') {
+      selectedInstance = picked;
+    }
+  }
+
+  if (!selectedInstance) {
+    const instIn = await text({
+      message: `请输入实例名称 (${DEFAULT_SERVICES_ROOT}/<instance>):`,
+      placeholder: 'redis-6379',
+      validate: (val) =>
+        validateInstanceName(safeTrim(val))
+          ? undefined
+          : '实例名必须匹配 [a-zA-Z0-9][a-zA-Z0-9._-]{0,63} 且不能包含路径遍历',
+    });
+    if (isCancel(instIn)) {
+      return null;
+    }
+    selectedInstance = safeTrim(instIn);
+  }
+
+  const action = await select({
+    message: `请选择对实例 "${selectedInstance}" 执行的操作:`,
+    options: [
+      { value: 'logs', label: '[只读] 查看最近日志 (logs --tail 100)' },
+      { value: 'up', label: '[修改] 启动实例 (up -d)' },
+      { value: 'restart', label: '[修改] 重启实例 (restart)' },
+      { value: 'down', label: '[修改] 停止并移除容器 (down，保留 data)' },
+      { value: 'back', label: '← 取消返回' },
+    ],
+  });
+  if (isCancel(action) || action === 'back') {
+    return null;
+  }
+
+  return runInstallManage(selectedInstance, {
+    ...globalOpts,
+    action: action as ComposeManageAction,
+    confirm: confirmFn,
+  });
+}
+
+async function runInteractiveInstallCompose(
+  service: ComposeServiceName,
+  globalOpts: GlobalOptions,
+  confirmFn: ((msg: string) => Promise<boolean>) | undefined,
+): Promise<ModuleResult<unknown> | null> {
+  const meta = COMPOSE_SERVICES[service];
+  const verChoice = await select({
+    message: `部署 ${meta.title} — 请选择镜像版本 Tag:`,
+    options: [
+      ...meta.recommendedVersions.map((ver, idx) => ({
+        value: ver,
+        label: idx === 0 ? `${ver} (推荐默认)` : ver,
+        hint: `${meta.image}:${ver}`,
+      })),
+      { value: '__custom__', label: '手动输入其他镜像版本 Tag' },
+      { value: 'back', label: '← 返回上级菜单' },
+    ],
+  });
+  if (isCancel(verChoice) || verChoice === 'back') {
+    return null;
+  }
+
+  let version = verChoice;
+  if (verChoice === '__custom__') {
+    const customVer = await text({
+      message: `请输入 ${meta.image} 版本 Tag:`,
+      initialValue: meta.defaultVersion,
+      validate: (val) => (validateImageTag(safeTrim(val)) ? undefined : '请输入合法的 Docker 镜像 Tag'),
+    });
+    if (isCancel(customVer)) {
+      return null;
+    }
+    version = safeTrim(customVer);
+  }
+
+  const portIn = await text({
+    message: `请输入宿主机映射主端口 (1-65535${meta.secondaryPort ? `，另含管理端口` : ''}):`,
+    initialValue: String(meta.defaultPort),
+    validate: (val) => {
+      const t = safeTrim(val);
+      return /^\d+$/.test(t) && Number(t) >= 1 && Number(t) <= 65535
+        ? undefined
+        : '请输入 1-65535 的整数端口';
+    },
+  });
+  if (isCancel(portIn)) {
+    return null;
+  }
+  const port = Number(safeTrim(portIn));
+
+  const dirIn = await text({
+    message: '请输入实例安装目录:',
+    initialValue: `${DEFAULT_SERVICES_ROOT}/${service}-${port}`,
+    validate: (val) => (validateSafePath(safeTrim(val)) ? undefined : '请输入安全的绝对路径'),
+  });
+  if (isCancel(dirIn)) {
+    return null;
+  }
+  const dir = safeTrim(dirIn);
+
+  const bindChoice = await select({
+    message: '请选择宿主机监听绑定地址:',
+    options: [
+      { value: '127.0.0.1', label: '127.0.0.1 (仅本机安全访问，推荐)' },
+      { value: '0.0.0.0', label: '0.0.0.0 (允许外部网络访问，请配合防火墙)' },
+      { value: '__custom__', label: '手动输入其他本机 IP' },
+    ],
+  });
+  if (isCancel(bindChoice)) {
+    return null;
+  }
+
+  let bindHost: string = bindChoice;
+  if (bindChoice === '__custom__') {
+    const customBind = await text({
+      message: '请输入绑定 IP 地址:',
+      initialValue: '127.0.0.1',
+      validate: (val) => {
+        const t = safeTrim(val);
+        return validateIpOrCidr(t) && !t.includes('/') ? undefined : '请输入合法 IPv4/IPv6 地址';
+      },
+    });
+    if (isCancel(customBind)) {
+      return null;
+    }
+    bindHost = safeTrim(customBind);
+  }
+
+  const memIn = await text({
+    message: '请输入容器内存上限 (mem_limit，如 512m / 1g):',
+    initialValue: meta.defaultMemLimit,
+    validate: (val) => (/^[1-9]\d*[kmgKMG]$/.test(safeTrim(val)) ? undefined : '格式如 512m 或 1g'),
+  });
+  if (isCancel(memIn)) {
+    return null;
+  }
+  const memLimit = safeTrim(memIn);
+
+  const prefixIn = await text({
+    message: '可选：自定义镜像仓库前缀以加速拉取 (直接回车使用默认 Docker Hub):',
+    defaultValue: '',
+    placeholder: 'registry.cn-hangzhou.aliyuncs.com/my-ns',
+    validate: (val) => {
+      const t = safeTrim(val);
+      if (!t) {
+        return undefined;
+      }
+      try {
+        validateRegistryPrefix(t);
+        return undefined;
+      } catch (err) {
+        return err instanceof Error ? err.message : '镜像仓库前缀格式无效';
+      }
+    },
+  });
+  if (isCancel(prefixIn)) {
+    return null;
+  }
+  const registryPrefix = safeTrim(prefixIn) || undefined;
+
+  let advertisedHost: string | undefined;
+  if (service === 'kafka') {
+    const advIn = await text({
+      message: '请输入 Kafka 对外宣告地址 ADVERTISED_HOST (供客户端连接):',
+      initialValue: bindHost === '0.0.0.0' || bindHost === '::' ? '127.0.0.1' : bindHost,
+      validate: (val) => (safeTrim(val) ? undefined : '对外宣告地址不能为空'),
+    });
+    if (isCancel(advIn)) {
+      return null;
+    }
+    advertisedHost = safeTrim(advIn);
+  }
+
+  return runInstallCompose(service, {
+    ...globalOpts,
+    version,
+    port,
+    dir,
+    bindHost,
+    memLimit,
+    registryPrefix,
+    advertisedHost,
+    confirm: confirmFn,
+  });
+}
+
 async function executeEntryInteractively(
   entry: RegistryCommand,
   globalOpts: GlobalOptions,
 ): Promise<ModuleResult<unknown> | void | null> {
   const confirmFn = createInteractiveConfirm(globalOpts);
+
+  if (entry.id.startsWith('install.') && entry.id !== 'install.ls' && entry.id !== 'install.manage') {
+    const svc = entry.name as ComposeServiceName;
+    if (svc in COMPOSE_SERVICES) {
+      return runInteractiveInstallCompose(svc, globalOpts, confirmFn);
+    }
+  }
 
   switch (entry.id) {
     case 'sys.cron':
@@ -1281,6 +1514,8 @@ async function executeEntryInteractively(
       return runInteractiveOpsNginxLog(globalOpts);
     case 'ops.io':
       return runInteractiveOpsIo(globalOpts, confirmFn);
+    case 'install.manage':
+      return runInteractiveInstallManage(globalOpts, confirmFn);
     default: {
       if (entry.mode === 'read') {
         const s = spinner();

@@ -20,6 +20,7 @@ import {
   type NativeFsDeps,
 } from './common.js';
 
+export const NVM_CHINA_SOURCE = 'https://gitee.com/mirrors/nvm.git';
 export const NVM_NODEJS_ORG_MIRROR = 'https://npmmirror.com/mirrors/node';
 export const NPM_CHINA_REGISTRY = 'https://registry.npmmirror.com';
 export const DEFAULT_PIP_MIRROR = 'https://mirrors.aliyun.com/pypi/simple/';
@@ -35,6 +36,7 @@ const NVM_BLOCK_RE = /# >>> ant-eyes nvm >>>[\s\S]*?# <<< ant-eyes nvm <<</;
 
 export interface InstallNvmOptions extends GlobalOptions, NativeFsDeps {
   nodeVersion?: string;
+  nvmSource?: string;
   homeDir?: string;
   nvmDir?: string;
   profilePath?: string;
@@ -150,6 +152,7 @@ export async function runInstallNvm(
   opts: InstallNvmOptions = {},
 ): Promise<ModuleResult<unknown>> {
   const nodeVersion = validateNodeVersion(opts.nodeVersion ?? '20');
+  const nvmSource = validateHttpUrl(opts.nvmSource ?? NVM_CHINA_SOURCE, 'NVM_SOURCE');
   const homeDir = opts.homeDir ?? os.homedir();
   const nvmDir = opts.nvmDir ?? path.posix.join(homeDir, '.nvm');
 
@@ -211,6 +214,7 @@ export async function runInstallNvm(
             ...C_ENV,
             NVM_DIR: nvmDir,
             PROFILE: '/dev/null',
+            NVM_SOURCE: nvmSource,
             NVM_NODEJS_ORG_MIRROR,
           },
           timeoutMs: 120_000,
@@ -266,7 +270,7 @@ export async function runInstallNvm(
       {
         severity: 'ok',
         title: `国内镜像环境变量与 Shell 配置片段 (${profilePath})`,
-        detail: profileSnippet,
+        detail: `${profileSnippet}\nNVM_SOURCE=${nvmSource}`,
       },
       {
         severity: 'ok',
@@ -291,6 +295,7 @@ export async function runInstallNvm(
         profilePath,
         profileChanged,
         profileSnippet,
+        nvmSource,
         nvmMirror: NVM_NODEJS_ORG_MIRROR,
         npmRegistry: NPM_CHINA_REGISTRY,
         plannedBackups,
@@ -305,7 +310,8 @@ export async function runInstallNvm(
 
   const confirmMsg = [
     `即将配置 nvm (${nvmDir}) 并安装/切换 Node.js ${nodeVersion}`,
-    `Node 镜像: ${NVM_NODEJS_ORG_MIRROR}`,
+    `nvm 仓库源 (NVM_SOURCE): ${nvmSource}`,
+    `Node 镜像 (NVM_NODEJS_ORG_MIRROR): ${NVM_NODEJS_ORG_MIRROR}`,
     `npm 源: ${NPM_CHINA_REGISTRY}`,
     `Shell 配置 (${profilePath})${profileChanged ? ' 将安全追加受管片段 (先备份)' : ' 已包含镜像配置 (保持不变)'}:\n${profileSnippet}`,
     `拟执行命令:\n  ${previewCommands.join('\n  ')}`,
@@ -382,6 +388,7 @@ export async function runInstallNvm(
         nvmDir,
         profilePath,
         profileUpdated: profileChanged,
+        nvmSource,
         nvmMirror: NVM_NODEJS_ORG_MIRROR,
         npmRegistry: NPM_CHINA_REGISTRY,
         backups,

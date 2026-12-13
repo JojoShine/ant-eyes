@@ -545,8 +545,20 @@ describe('Troubleshooting guide (GUIDE_SCENARIOS & runGuide) and CLI registratio
     });
 
     expect(sysSpy).toHaveBeenCalledTimes(1);
+    const sysCallOpts = sysSpy.mock.calls[0][0] as Record<string, unknown>;
+    expect(sysCallOpts.noColor).toBe(true);
+    expect(sysCallOpts).not.toHaveProperty('isTTY');
+    expect(sysCallOpts).not.toHaveProperty('writeOut');
+    expect(sysCallOpts).not.toHaveProperty('selectFn');
+    expect(sysCallOpts).not.toHaveProperty('confirmFn');
+
     expect(threatSpy).not.toHaveBeenCalled();
     expect(trafficSpy).toHaveBeenCalledTimes(1);
+    const trafficCallOpts = trafficSpy.mock.calls[0][0] as Record<string, unknown>;
+    expect(trafficCallOpts.noColor).toBe(true);
+    expect(trafficCallOpts).not.toHaveProperty('isTTY');
+    expect(trafficCallOpts).not.toHaveProperty('writeOut');
+    expect(trafficCallOpts).not.toHaveProperty('spinnerFn');
     expect(trafficSpinnerActive).toBe(false);
     expect(spinnerEvents.some((e) => e.includes('ops traffic'))).toBe(false);
     expect(spinnerEvents.some((e) => e.includes('sys status'))).toBe(true);
@@ -697,5 +709,63 @@ describe('Troubleshooting guide (GUIDE_SCENARIOS & runGuide) and CLI registratio
     portsSpy.mockRestore();
     fwSpy.mockRestore();
     probeSpy.mockRestore();
+  });
+
+  it('sets NVM_SOURCE in install.sh env and dry-run metadata, and rejects unsafe nvmSource overrides', async () => {
+    const tmp = await makeTempDir();
+    const runner = vi.fn<CommandRunner>(async (bin, args) => okExec(bin, args, 'v20.18.0'));
+
+    await expect(
+      runInstallNvm({
+        nodeVersion: '20',
+        nvmSource: 'https://bad.mirror/nvm.git;rm -rf /',
+        homeDir: tmp,
+        profilePath: path.join(tmp, '.bashrc'),
+        runner,
+        dryRun: true,
+      }),
+    ).rejects.toThrow(/NVM_SOURCE/i);
+
+    const dryRes = await runInstallNvm({
+      nodeVersion: '20',
+      homeDir: tmp,
+      profilePath: path.join(tmp, '.bashrc'),
+      runner,
+      dryRun: true,
+    });
+    const dryData = dryRes.data as { nvmSource?: string };
+    expect(dryData.nvmSource).toBe('https://gitee.com/mirrors/nvm.git');
+    expect(dryRes.findings.map((f) => f.detail).join('\n')).toContain('https://gitee.com/mirrors/nvm.git');
+
+    await runInstallNvm({
+      nodeVersion: '20',
+      homeDir: tmp,
+      profilePath: path.join(tmp, '.bashrc'),
+      nvmDir: path.join(tmp, '.nvm'),
+      runner,
+      yes: true,
+    });
+
+    const installScriptCall = runner.mock.calls.find(
+      ([bin, args]) => bin === 'bash' && args.length === 1 && args[0].endsWith('install.sh'),
+    );
+    expect(installScriptCall).toBeDefined();
+    expect(installScriptCall![2]?.env?.NVM_SOURCE).toBe('https://gitee.com/mirrors/nvm.git');
+    expect(installScriptCall![2]?.env?.NVM_NODEJS_ORG_MIRROR).toBe(NVM_NODEJS_ORG_MIRROR);
+
+    const customRunner = vi.fn<CommandRunner>(async (bin, args) => okExec(bin, args, 'v20.18.0'));
+    await runInstallNvm({
+      nodeVersion: '20',
+      nvmSource: 'https://mirror.example.com/nvm.git',
+      homeDir: tmp,
+      profilePath: path.join(tmp, '.bashrc'),
+      nvmDir: path.join(tmp, '.nvm-custom'),
+      runner: customRunner,
+      yes: true,
+    });
+    const customCall = customRunner.mock.calls.find(
+      ([bin, args]) => bin === 'bash' && args.length === 1 && args[0].endsWith('install.sh'),
+    );
+    expect(customCall?.[2]?.env?.NVM_SOURCE).toBe('https://mirror.example.com/nvm.git');
   });
 });

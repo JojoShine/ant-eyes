@@ -340,8 +340,16 @@ export async function runGuide(
       }
     }
 
+    const forwardGlobalOpts: GlobalOptions = {
+      ...(opts.json !== undefined ? { json: opts.json } : {}),
+      ...(opts.dryRun !== undefined ? { dryRun: opts.dryRun } : {}),
+      ...(opts.yes !== undefined ? { yes: opts.yes } : {}),
+      ...(opts.autoInstall !== undefined ? { autoInstall: opts.autoInstall } : {}),
+      ...(opts.noColor !== undefined ? { noColor: opts.noColor } : {}),
+    };
+
     const runOpts: GlobalOptions & Record<string, unknown> = {
-      ...opts,
+      ...forwardGlobalOpts,
       ...(step.stepOpts ?? {}),
     };
 
@@ -372,7 +380,7 @@ export async function runGuide(
 
     if (result && typeof result === 'object') {
       writeOut('');
-      writeOut(formatCommandOutput(entry, result, opts));
+      writeOut(formatCommandOutput(entry, result, forwardGlobalOpts));
       writeOut('');
     }
   }

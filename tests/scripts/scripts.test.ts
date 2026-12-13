@@ -348,6 +348,106 @@ describe('scripts/bootstrap.sh and scripts/build-offline-bundle.sh', () => {
     }
   });
 
+  it('activates nvm PATH in parent shell for live online and offline runs when Node >= 18 is only installed via nvm', async () => {
+    const sandbox = await makeTempDir('ant-eyes-nvm-parent-path-');
+    const nvmDir = path.join(sandbox, '.nvm');
+    const nvmBin = path.join(nvmDir, 'versions/node/v20.18.1/bin');
+    const sysBin = await createMockBinDir({
+      uname: 'if [[ "${1:-}" == "-m" ]]; then echo "x86_64"; else echo "Linux"; fi',
+      ldd: 'echo "ldd (Ubuntu GLIBC 2.35) 2.35"',
+    });
+    const npmCallsLog = path.join(sandbox, 'npm-calls.log');
+
+    await fs.mkdir(nvmBin, { recursive: true });
+    await fs.writeFile(
+      path.join(nvmDir, 'nvm.sh'),
+      `export PATH="${nvmBin}:$PATH"\n`,
+      { mode: 0o644 },
+    );
+    await fs.writeFile(
+      path.join(nvmBin, 'node'),
+      '#!/usr/bin/env bash\nif [[ "${1:-}" == "-v" ]]; then echo "v20.18.1"; fi\n',
+      { mode: 0o755 },
+    );
+    await fs.writeFile(
+      path.join(nvmBin, 'npm'),
+      `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "${npmCallsLog}"\n`,
+      { mode: 0o755 },
+    );
+    await fs.writeFile(
+      path.join(nvmBin, 'ant-eyes'),
+      '#!/usr/bin/env bash\necho "4.0.0"\n',
+      { mode: 0o755 },
+    );
+
+    const onlineRes = await runCommand('bash', [BOOTSTRAP_PATH, '--online'], {
+      cwd: REPO_ROOT,
+      env: {
+        PATH: `${sysBin}:/usr/bin:/bin`,
+        HOME: sandbox,
+        NVM_DIR: nvmDir,
+      },
+    });
+
+    expect(onlineRes.code).toBe(0);
+    expect(onlineRes.stdout).toContain('Detected Node.js v20.18.1 (>= 18)');
+
+    const bundleDir = path.join(sandbox, 'bundle');
+    await fs.mkdir(path.join(bundleDir, 'runtime'), { recursive: true });
+    await fs.writeFile(path.join(bundleDir, 'runtime/ant-eyes-4.0.0.tgz'), 'dummy');
+
+    const offlineRes = await runCommand('bash', [BOOTSTRAP_PATH, '--offline', bundleDir], {
+      cwd: REPO_ROOT,
+      env: {
+        PATH: `${sysBin}:/usr/bin:/bin`,
+        HOME: sandbox,
+        NVM_DIR: nvmDir,
+      },
+    });
+
+    expect(offlineRes.code).toBe(0);
+    expect(offlineRes.stdout).toContain('Detected Node.js v20.18.1 (>= 18)');
+
+    const recordedCalls = await fs.readFile(npmCallsLog, 'utf8');
+    expect(recordedCalls).toContain('config set registry https://registry.npmmirror.com');
+    expect(recordedCalls).toContain('install -g ant-eyes --registry=https://registry.npmmirror.com');
+    expect(recordedCalls).toContain(`install -g --offline ${path.join(bundleDir, 'runtime/ant-eyes-4.0.0.tgz')}`);
+  });
+
+  it('uses explicit CentOS 7 Vault 7.9.2009 / epel-archive URLs and fails loudly on missing required DEB packages', async () => {
+    const bundleScript = await fs.readFile(BUNDLE_SCRIPT_PATH, 'utf8');
+
+    expect(bundleScript).toContain('https://mirrors.aliyun.com/centos-vault/7.9.2009');
+    expect(bundleScript).toContain('https://mirrors.aliyun.com/centos-vault/altarch/7.9.2009');
+    expect(bundleScript).toContain('https://mirrors.aliyun.com/epel-archive/7/\\$basearch/');
+    expect(bundleScript).not.toContain('mirror.centos.org');
+
+    const debSectionMatch = /if \[\[ "\$repo_type" == "deb" \]\]; then([\s\S]*?)elif \[\[ "\$DISTRO" == "centos7" \]\]/.exec(
+      bundleScript,
+    );
+    expect(debSectionMatch).not.toBeNull();
+    const debSection = debSectionMatch?.[1] ?? '';
+
+    const depsLoopMatch = /for pkg in \$deps; do([\s\S]*?)done/.exec(debSection);
+    const reqLoopMatch = /for pkg in \$PKG_LIST; do([\s\S]*?)done/.exec(debSection);
+    expect(depsLoopMatch?.[1]).toContain('|| true');
+    expect(reqLoopMatch?.[1]).toContain('apt-get download "$pkg"');
+    expect(reqLoopMatch?.[1]).not.toContain('|| true');
+
+    const [c7x64, c7arm64] = await Promise.all([
+      runCommand('bash', [BUNDLE_SCRIPT_PATH, '--distro', 'centos7', '--arch', 'x86_64', '--dry-run'], {
+        cwd: REPO_ROOT,
+      }),
+      runCommand('bash', [BUNDLE_SCRIPT_PATH, '--distro', 'centos7', '--arch', 'aarch64', '--dry-run'], {
+        cwd: REPO_ROOT,
+      }),
+    ]);
+    expect(c7x64.code).toBe(0);
+    expect(c7x64.stdout).toContain('linux-x64-glibc-217.tar.gz');
+    expect(c7arm64.code).toBe(0);
+    expect(c7arm64.stdout).toContain('linux-arm64.tar.gz');
+  });
+
   it('confirms zero legacy v3 files remain and documentation + npm pack allowlist are clean', async () => {
     const legacyPaths = [
       'bin/install.js',

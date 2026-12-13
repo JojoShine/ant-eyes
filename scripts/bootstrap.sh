@@ -201,6 +201,24 @@ detect_pkg_manager() {
   fi
 }
 
+activate_nvm_in_parent_shell() {
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    return 0
+  fi
+  if [[ "${ANT_EYES_BOOTSTRAP_SKIP_SYSTEM_NODE_FALLBACK:-0}" == "1" ]]; then
+    return 0
+  fi
+  if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ -s "${NVM_DIR}/nvm.sh" ]]; then
+    set +eu
+    # shellcheck source=/dev/null
+    . "${NVM_DIR}/nvm.sh" >/dev/null 2>&1 || true
+    set -eu
+  fi
+}
+
 detect_node_status() {
   local ver="" major=0
   if command -v node >/dev/null 2>&1; then
@@ -463,6 +481,7 @@ run_online_mode() {
   log_info "Mode: online | Arch: ${arch} | glibc: ${glibc_ver:-unknown}"
 
   if (( node_major >= 18 )); then
+    activate_nvm_in_parent_shell
     log_ok "Detected Node.js ${node_ver} (>= 18), skipping nvm/Node.js installation"
   else
     if (( node_major > 0 )); then
@@ -631,6 +650,7 @@ run_offline_mode() {
   log_info "Found runtime tarball: $(basename "$ant_tgz")"
 
   if (( node_major >= 18 )); then
+    activate_nvm_in_parent_shell
     log_ok "Detected Node.js ${node_ver} (>= 18), skipping offline Node extraction"
   else
     if [[ -z "$node_tarball" ]]; then

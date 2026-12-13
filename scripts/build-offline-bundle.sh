@@ -371,7 +371,8 @@ EOF
           apt-get download "$pkg" >/dev/null 2>&1 || true
         done
         for pkg in $PKG_LIST; do
-          apt-get download "$pkg" >/dev/null 2>&1 || true
+          echo "Downloading required package: $pkg"
+          apt-get download "$pkg" >/dev/null
         done
         dpkg-scanpackages . /dev/null | gzip -9c > Packages.gz
         ls -1 /repo/*.deb >/dev/null
@@ -383,12 +384,41 @@ EOF
       -e TARGET_ARCH="$ARCH" \
       "$docker_image" \
       bash -euo pipefail -c '
-        sed -i "s|^mirrorlist=|#mirrorlist=|g" /etc/yum.repos.d/CentOS-*.repo || true
-        sed -i "s|^#baseurl=http://mirror.centos.org|baseurl=https://mirrors.aliyun.com/centos-vault|g" /etc/yum.repos.d/CentOS-*.repo || true
+        if [[ "$TARGET_ARCH" == "aarch64" ]]; then
+          VAULT_ROOT="https://mirrors.aliyun.com/centos-vault/altarch/7.9.2009"
+        else
+          VAULT_ROOT="https://mirrors.aliyun.com/centos-vault/7.9.2009"
+        fi
+        rm -f /etc/yum.repos.d/CentOS-*.repo /etc/yum.repos.d/epel*.repo
+        cat > /etc/yum.repos.d/CentOS-Base.repo <<REPOEOF
+[base]
+name=CentOS-7 - Base - Vault Mirror
+baseurl=${VAULT_ROOT}/os/\$basearch/
+gpgcheck=0
+enabled=1
+
+[updates]
+name=CentOS-7 - Updates - Vault Mirror
+baseurl=${VAULT_ROOT}/updates/\$basearch/
+gpgcheck=0
+enabled=1
+
+[extras]
+name=CentOS-7 - Extras - Vault Mirror
+baseurl=${VAULT_ROOT}/extras/\$basearch/
+gpgcheck=0
+enabled=1
+REPOEOF
+        cat > /etc/yum.repos.d/epel.repo <<REPOEOF
+[epel]
+name=Extra Packages for Enterprise Linux 7 - \$basearch
+baseurl=https://mirrors.aliyun.com/epel-archive/7/\$basearch/
+enabled=1
+gpgcheck=0
+REPOEOF
+        yum clean all -q
         yum makecache -q
-        yum install -y -q createrepo yum-utils epel-release
-        sed -i "s|^metalink=|#metalink=|g" /etc/yum.repos.d/epel*.repo || true
-        sed -i "s|^#baseurl=http://download.fedoraproject.org/pub/epel|baseurl=https://mirrors.aliyun.com/epel-archive|g" /etc/yum.repos.d/epel*.repo || true
+        yum install -y -q createrepo yum-utils
         repotrack -a "$TARGET_ARCH" -p /repo $PKG_LIST || yumdownloader --resolve --destdir=/repo $PKG_LIST
         createrepo /repo
       '

@@ -12,7 +12,7 @@ import {
   text,
 } from '@clack/prompts';
 import { runCommand } from './core/exec.js';
-import { validateCronExpr, validateIpOrCidr } from './core/guard.js';
+import { validateCronExpr, validateIpOrCidr, validatePortSpec, validateSafePath } from './core/guard.js';
 import { detectPlatform } from './core/platform.js';
 import type { CommandGroup, GlobalOptions, ModuleResult, Severity } from './core/types.js';
 import {
@@ -30,6 +30,11 @@ import { runSysTime, validateTimezone } from './modules/sys/time.js';
 import { normalizeMountPoint, runSysDisk, type SysDiskData } from './modules/sys/disk.js';
 import { runSysRepo, type MirrorProvider } from './modules/sys/repo.js';
 import { parseProbeTarget, runNetProbe } from './modules/net/probe.js';
+import { runSecFw, type TransportProto } from './modules/sec/firewall.js';
+import { runSecRich, type RichRuleKind } from './modules/sec/rich.js';
+import { runSecWhitelist } from './modules/sec/whitelist.js';
+import { runSecAcl } from './modules/sec/acl.js';
+import { runSecCert, type CertIssueMethod } from './modules/sec/cert.js';
 
 /** Real-time host status snapshot displayed in the interactive top bar. */
 export interface HeaderSnapshot {
@@ -682,6 +687,403 @@ async function runInteractiveNetProbe(
   }
 }
 
+async function runInteractiveSecFw(
+  globalOpts: GlobalOptions,
+  confirmFn: ((msg: string) => Promise<boolean>) | undefined,
+): Promise<ModuleResult<unknown> | null> {
+  const action = await select({
+    message: '防火墙状态与端口管理 (sec fw) — 请选择操作:',
+    options: [
+      { value: 'status', label: '[只读] 查看防火墙状态、开放端口与 SELinux/AppArmor' },
+      { value: 'open', label: '[修改] 放行端口或端口段' },
+      { value: 'close', label: '[修改] 关闭已放行端口 (含 SSH 防锁死检查)' },
+      { value: 'back', label: '← 返回上级菜单' },
+    ],
+  });
+  if (isCancel(action) || action === 'back') {
+    return null;
+  }
+  if (action === 'status') {
+    return runSecFw({ ...globalOpts, action: 'status' });
+  }
+
+  const portInput = await text({
+    message: '请输入端口或端口段 (如 80 或 8000-8010):',
+    placeholder: '443',
+    validate: (val) => (validatePortSpec(val.trim()) ? undefined : '请输入合法端口 (1-65535) 或端口段'),
+  });
+  if (isCancel(portInput)) {
+    return null;
+  }
+
+  const proto = await select({
+    message: '请选择传输协议:',
+    options: [
+      { value: 'tcp', label: 'TCP' },
+      { value: 'udp', label: 'UDP' },
+    ],
+  });
+  if (isCancel(proto)) {
+    return null;
+  }
+
+  const scope = await select({
+    message: '请选择生效范围:',
+    options: [
+      { value: 'permanent', label: '永久生效 + 立即重载 (推荐)' },
+      { value: 'temporary', label: '仅临时生效 (重启防火墙失效)' },
+    ],
+  });
+  if (isCancel(scope)) {
+    return null;
+  }
+
+  return runSecFw({
+    ...globalOpts,
+    action: action as 'open' | 'close',
+    port: portInput.trim(),
+    proto: proto as TransportProto,
+    temporary: scope === 'temporary',
+    confirm: confirmFn,
+  });
+}
+
+async function runInteractiveSecRich(
+  globalOpts: GlobalOptions,
+  confirmFn: ((msg: string) => Promise<boolean>) | undefined,
+): Promise<ModuleResult<unknown> | null> {
+  const action = await select({
+    message: '防火墙富规则管理 (sec rich) — 请选择操作:',
+    options: [
+      { value: 'list', label: '[只读] 查看当前富规则 / 编号规则' },
+      { value: 'add', label: '[修改] 添加富规则 (源IP限制/端口转发/限速/自定义)' },
+      { value: 'delete', label: '[修改] 按编号删除规则' },
+      { value: 'back', label: '← 返回上级菜单' },
+    ],
+  });
+  if (isCancel(action) || action === 'back') {
+    return null;
+  }
+  if (action === 'list') {
+    return runSecRich({ ...globalOpts, action: 'list' });
+  }
+
+  if (action === 'delete') {
+    const idxInput = await text({
+      message: '请输入要删除的规则编号 (>= 1):',
+      placeholder: '1',
+      validate: (val) => (/^[1-9]\d*$/.test(val.trim()) ? undefined : '请输入 >= 1 的整数编号'),
+    });
+    if (isCancel(idxInput)) {
+      return null;
+    }
+    return runSecRich({
+      ...globalOpts,
+      action: 'delete',
+      index: Number(idxInput.trim()),
+      confirm: confirmFn,
+    });
+  }
+
+  const kind = await select({
+    message: '请选择富规则类型:',
+    options: [
+      { value: 'allow-src', label: '1. 指定源 IP/CIDR 允许访问端口' },
+      { value: 'deny-src', label: '2. 指定源 IP/CIDR 拒绝访问' },
+      { value: 'forward-port', label: '3. 端口转发 (firewalld 完整支持)' },
+      { value: 'rate-limit', label: '4. 连接速率限制 (如 10/m)' },
+      { value: 'custom', label: '5. 手动输入自定义富规则字符串' },
+    ],
+  });
+  if (isCancel(kind)) {
+    return null;
+  }
+
+  const ruleKind = kind as RichRuleKind;
+  if (ruleKind === 'custom') {
+    const rawRule = await text({
+      message: '请输入完整 firewalld 富规则字符串:',
+      placeholder: 'rule family="ipv4" service name="https" accept',
+    });
+    if (isCancel(rawRule)) {
+      return null;
+    }
+    return runSecRich({
+      ...globalOpts,
+      action: 'add',
+      kind: 'custom',
+      rule: rawRule.trim(),
+      confirm: confirmFn,
+    });
+  }
+
+  let cidr: string | undefined;
+  if (ruleKind === 'allow-src' || ruleKind === 'deny-src') {
+    const cidrIn = await text({
+      message: '请输入来源 IP 或 CIDR:',
+      placeholder: '10.0.0.0/24',
+      validate: (val) => (validateIpOrCidr(val.trim()) ? undefined : '请输入合法 IPv4/IPv6 或 CIDR'),
+    });
+    if (isCancel(cidrIn)) {
+      return null;
+    }
+    cidr = cidrIn.trim();
+  }
+
+  const portIn = await text({
+    message: '请输入目标端口 (allow/deny 可留空表示全部端口):',
+    defaultValue: ruleKind === 'allow-src' || ruleKind === 'deny-src' ? '' : '22',
+    validate: (val) => {
+      const t = val.trim();
+      if (!t && (ruleKind === 'allow-src' || ruleKind === 'deny-src')) {
+        return undefined;
+      }
+      return validatePortSpec(t) ? undefined : '请输入合法端口或端口段';
+    },
+  });
+  if (isCancel(portIn)) {
+    return null;
+  }
+  const port = portIn.trim() || undefined;
+
+  let toPort: string | undefined;
+  let toAddr: string | undefined;
+  let limit: string | undefined;
+
+  if (ruleKind === 'forward-port') {
+    const tpIn = await text({
+      message: '请输入转发目标端口:',
+      placeholder: '80',
+      validate: (val) => (validatePortSpec(val.trim()) ? undefined : '请输入合法目标端口'),
+    });
+    if (isCancel(tpIn)) {
+      return null;
+    }
+    toPort = tpIn.trim();
+    const taIn = await text({
+      message: '可选：转发目标 IP (本机转发直接回车跳过):',
+      defaultValue: '',
+      validate: (val) => {
+        const t = val.trim();
+        if (!t) return undefined;
+        return validateIpOrCidr(t) && !t.includes('/') ? undefined : '请输入合法单播 IP';
+      },
+    });
+    if (isCancel(taIn)) {
+      return null;
+    }
+    toAddr = taIn.trim() || undefined;
+  } else if (ruleKind === 'rate-limit') {
+    const limIn = await text({
+      message: '请输入连接速率上限 (格式 <数值>/<s|m|h|d>，如 10/m):',
+      initialValue: '10/m',
+      validate: (val) => (/^[1-9]\d*\/[smhd]$/.test(val.trim()) ? undefined : '格式如 10/m'),
+    });
+    if (isCancel(limIn)) {
+      return null;
+    }
+    limit = limIn.trim();
+  }
+
+  return runSecRich({
+    ...globalOpts,
+    action: 'add',
+    kind: ruleKind,
+    cidr,
+    port,
+    proto: 'tcp',
+    toPort,
+    toAddr,
+    limit,
+    confirm: confirmFn,
+  });
+}
+
+async function runInteractiveSecWhitelist(
+  globalOpts: GlobalOptions,
+  confirmFn: ((msg: string) => Promise<boolean>) | undefined,
+): Promise<ModuleResult<unknown> | null> {
+  const action = await select({
+    message: '端口白名单与 IP 封禁 (sec whitelist) — 请选择操作:',
+    options: [
+      { value: 'list', label: '[只读] 查看当前白名单与封禁规则' },
+      { value: 'whitelist', label: '[修改] 配置端口来源 IP/CIDR 白名单 (含 SSH 防锁死)' },
+      { value: 'ban', label: '[修改] 快捷封禁恶意 IP / CIDR' },
+      { value: 'unban', label: '[修改] 解封已封禁 IP / CIDR' },
+      { value: 'back', label: '← 返回上级菜单' },
+    ],
+  });
+  if (isCancel(action) || action === 'back') {
+    return null;
+  }
+  if (action === 'list') {
+    return runSecWhitelist({ ...globalOpts, action: 'list' });
+  }
+  if (action === 'ban' || action === 'unban') {
+    const ipIn = await text({
+      message: `请输入要${action === 'ban' ? '封禁' : '解封'}的 IP 或 CIDR:`,
+      placeholder: '1.2.3.4',
+      validate: (val) => (validateIpOrCidr(val.trim()) ? undefined : '请输入合法 IPv4/IPv6 或 CIDR'),
+    });
+    if (isCancel(ipIn)) {
+      return null;
+    }
+    return runSecWhitelist({
+      ...globalOpts,
+      action,
+      ip: ipIn.trim(),
+      confirm: confirmFn,
+    });
+  }
+
+  const portIn = await text({
+    message: '请输入要配置白名单的目标端口 (如 22 / 5432 / 6379):',
+    initialValue: '22',
+    validate: (val) => (/^\d+$/.test(val.trim()) && Number(val.trim()) >= 1 && Number(val.trim()) <= 65535 ? undefined : '请输入 1-65535 的端口号'),
+  });
+  if (isCancel(portIn)) {
+    return null;
+  }
+
+  const cidrsIn = await text({
+    message: '请输入允许访问的来源 IP/CIDR (多个用逗号分隔):',
+    placeholder: '10.0.0.0/24,192.168.1.10',
+    validate: (val) => {
+      const items = val.split(',').map((s) => s.trim()).filter(Boolean);
+      return items.length > 0 && items.every((c) => validateIpOrCidr(c)) ? undefined : '请输入合法 IP/CIDR 列表';
+    },
+  });
+  if (isCancel(cidrsIn)) {
+    return null;
+  }
+
+  return runSecWhitelist({
+    ...globalOpts,
+    action: 'whitelist',
+    port: Number(portIn.trim()),
+    proto: 'tcp',
+    cidrs: cidrsIn.trim(),
+    confirm: confirmFn,
+  });
+}
+
+async function runInteractiveSecAcl(
+  globalOpts: GlobalOptions,
+  confirmFn: ((msg: string) => Promise<boolean>) | undefined,
+): Promise<ModuleResult<unknown> | null> {
+  const kind = await select({
+    message: '网络分组与文件 ACL (sec acl) — 请选择分类:',
+    options: [
+      { value: 'hosts', label: 'TCP Wrappers (/etc/hosts.allow & hosts.deny)' },
+      { value: 'ipset', label: 'firewalld ipset 网络分组' },
+      { value: 'posix', label: '文件 POSIX ACL (getfacl / setfacl)' },
+      { value: 'back', label: '← 返回上级菜单' },
+    ],
+  });
+  if (isCancel(kind) || kind === 'back') {
+    return null;
+  }
+
+  if (kind === 'hosts') {
+    return runSecAcl({ ...globalOpts, kind: 'hosts', action: 'list', confirm: confirmFn });
+  }
+  if (kind === 'ipset') {
+    return runSecAcl({ ...globalOpts, kind: 'ipset', action: 'list', confirm: confirmFn });
+  }
+
+  const pathIn = await text({
+    message: '请输入要查看 POSIX ACL 的文件或目录绝对路径:',
+    placeholder: '/var/log/nginx',
+    validate: (val) => (validateSafePath(val.trim()) ? undefined : '请输入安全的绝对路径'),
+  });
+  if (isCancel(pathIn)) {
+    return null;
+  }
+  return runSecAcl({
+    ...globalOpts,
+    kind: 'posix',
+    action: 'list',
+    targetPath: pathIn.trim(),
+    confirm: confirmFn,
+  });
+}
+
+async function runInteractiveSecCert(
+  globalOpts: GlobalOptions,
+  confirmFn: ((msg: string) => Promise<boolean>) | undefined,
+): Promise<ModuleResult<unknown> | null> {
+  const action = await select({
+    message: 'SSL 证书巡检与 Certbot (sec cert) — 请选择操作:',
+    options: [
+      { value: 'scan', label: '[只读] 扫描本地 SSL 证书到期时间' },
+      { value: 'check-timer', label: '[只读] 检查 Certbot 自动续期定时任务' },
+      { value: 'install', label: '[修改] 安装 Certbot' },
+      { value: 'issue', label: '[修改] 签发新 SSL 证书 (nginx/standalone/webroot)' },
+      { value: 'renew', label: '[修改] 立即触发证书续期' },
+      { value: 'back', label: '← 返回上级菜单' },
+    ],
+  });
+  if (isCancel(action) || action === 'back') {
+    return null;
+  }
+
+  if (action === 'scan' || action === 'check-timer') {
+    return runSecCert({ ...globalOpts, action });
+  }
+  if (action === 'install' || action === 'renew') {
+    return runSecCert({ ...globalOpts, action, confirm: confirmFn });
+  }
+
+  const domainIn = await text({
+    message: '请输入申请证书的域名 (多域名用逗号分隔):',
+    placeholder: 'example.com,www.example.com',
+  });
+  if (isCancel(domainIn)) {
+    return null;
+  }
+  const emailIn = await text({
+    message: '请输入通知邮箱:',
+    placeholder: 'ops@example.com',
+  });
+  if (isCancel(emailIn)) {
+    return null;
+  }
+  const method = await select({
+    message: '请选择验证方式:',
+    options: [
+      { value: 'nginx', label: 'nginx (通过 Nginx 插件验证)' },
+      { value: 'standalone', label: 'standalone (临时占用 80 端口)' },
+      { value: 'webroot', label: 'webroot (指定静态目录)' },
+    ],
+  });
+  if (isCancel(method)) {
+    return null;
+  }
+
+  let webroot: string | undefined;
+  if (method === 'webroot') {
+    const wrIn = await text({
+      message: '请输入 webroot 目录绝对路径:',
+      initialValue: '/var/www/html',
+      validate: (val) => (validateSafePath(val.trim()) ? undefined : '请输入安全的绝对路径'),
+    });
+    if (isCancel(wrIn)) {
+      return null;
+    }
+    webroot = wrIn.trim();
+  }
+
+  return runSecCert({
+    ...globalOpts,
+    action: 'issue',
+    domain: domainIn.trim(),
+    email: emailIn.trim(),
+    method: method as CertIssueMethod,
+    webroot,
+    confirm: confirmFn,
+  });
+}
+
 async function executeEntryInteractively(
   entry: RegistryCommand,
   globalOpts: GlobalOptions,
@@ -699,6 +1101,16 @@ async function executeEntryInteractively(
       return runInteractiveSysRepo(globalOpts, confirmFn);
     case 'net.probe':
       return runInteractiveNetProbe(globalOpts);
+    case 'sec.fw':
+      return runInteractiveSecFw(globalOpts, confirmFn);
+    case 'sec.rich':
+      return runInteractiveSecRich(globalOpts, confirmFn);
+    case 'sec.whitelist':
+      return runInteractiveSecWhitelist(globalOpts, confirmFn);
+    case 'sec.acl':
+      return runInteractiveSecAcl(globalOpts, confirmFn);
+    case 'sec.cert':
+      return runInteractiveSecCert(globalOpts, confirmFn);
     default: {
       if (entry.mode === 'read') {
         const s = spinner();

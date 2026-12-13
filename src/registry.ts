@@ -18,6 +18,33 @@ import { runNetInfo, type NetInfoData } from './modules/net/info.js';
 import { runNetArp, type ArpEntry } from './modules/net/arp.js';
 import { runNetPorts, type NetPortsData } from './modules/net/ports.js';
 import { runNetProbe, type ProbeData } from './modules/net/probe.js';
+import {
+  runSecFw,
+  type FirewallAction,
+  type FwStatusData,
+  type TransportProto,
+} from './modules/sec/firewall.js';
+import {
+  runSecRich,
+  type IndexedRichRule,
+  type RichAction,
+  type RichRuleKind,
+} from './modules/sec/rich.js';
+import { runSecWhitelist, type WhitelistAction } from './modules/sec/whitelist.js';
+import {
+  runSecAcl,
+  type AclAction,
+  type AclKind,
+  type IpsetInfo,
+  type PosixAclEntry,
+  type TcpWrapperEntry,
+} from './modules/sec/acl.js';
+import {
+  runSecCert,
+  type CertAction,
+  type CertInspectEntry,
+  type CertIssueMethod,
+} from './modules/sec/cert.js';
 
 /** Metadata for one of the 5 top-level navigation groups. */
 export interface TopGroupMeta {
@@ -466,12 +493,131 @@ function strOpt(val: unknown): string | undefined {
   return typeof val === 'string' && val.trim().length > 0 ? val.trim() : undefined;
 }
 
-function parseDeleteIndex(rawOpts: ExtraOpts): number | undefined {
-  const candidate = rawOpts.deleteIndex ?? rawOpts.delete;
-  if (candidate === undefined || candidate === null || candidate === '') {
+function parseNumOpt(val: unknown): number | undefined {
+  if (val === undefined || val === null || val === '') {
     return undefined;
   }
-  return typeof candidate === 'number' ? candidate : Number(candidate);
+  return typeof val === 'number' ? val : Number(val);
+}
+
+function parseDeleteIndex(rawOpts: ExtraOpts): number | undefined {
+  return parseNumOpt(rawOpts.deleteIndex ?? rawOpts.delete);
+}
+
+function formatSecFwTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
+  const rawData = result.data as { status?: FwStatusData } & Partial<FwStatusData> | undefined;
+  const status = rawData?.status ?? (typeof rawData?.engine === 'string' ? (rawData as FwStatusData) : undefined);
+  if (!status || !status.engine) {
+    return '';
+  }
+  const rows: string[][] = [
+    ['防火墙引擎', status.engine],
+    ['运行状态', status.active ? '运行中' : '未激活'],
+    ['默认 Zone', status.zone ?? '-'],
+    ['默认策略', status.policy ?? '-'],
+    ['开放端口', status.ports?.length ? status.ports.join(', ') : '-'],
+    ['放行服务', status.services?.length ? status.services.join(', ') : '-'],
+    ['富规则数', String(status.richRuleCount ?? 0)],
+  ];
+  if (status.selinux) {
+    rows.push(['SELinux', status.selinux]);
+  }
+  if (status.apparmor) {
+    rows.push(['AppArmor', status.apparmor]);
+  }
+  return renderTable(['项目', '状态值'], rows, { noColor: opts.noColor });
+}
+
+function formatSecRichTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
+  const data = result.data as { rules?: IndexedRichRule[] } | undefined;
+  if (!data || !Array.isArray(data.rules) || data.rules.length === 0) {
+    return '';
+  }
+  return renderTable(
+    ['编号', '规则内容'],
+    data.rules.map((r) => [String(r.index), r.raw]),
+    { noColor: opts.noColor },
+  );
+}
+
+function formatSecWhitelistTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
+  const data = result.data as { rules?: string[]; openPorts?: string[] } | undefined;
+  if (!data || !Array.isArray(data.rules) || data.rules.length === 0) {
+    return '';
+  }
+  return renderTable(
+    ['编号', '白名单/封禁规则'],
+    data.rules.map((rule, idx) => [String(idx + 1), rule]),
+    { noColor: opts.noColor },
+  );
+}
+
+function formatSecAclTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
+  const data = result.data as {
+    kind?: string;
+    entries?: PosixAclEntry[];
+    allowEntries?: TcpWrapperEntry[];
+    denyEntries?: TcpWrapperEntry[];
+    ipsets?: IpsetInfo[];
+  } | undefined;
+  if (!data) {
+    return '';
+  }
+  if (data.kind === 'posix' && Array.isArray(data.entries) && data.entries.length > 0) {
+    return renderTable(
+      ['类型', '主体', '权限', '默认继承'],
+      data.entries.map((e) => [e.type, e.name || '(默认)', e.perms, e.isDefault ? '是' : '否']),
+      { noColor: opts.noColor },
+    );
+  }
+  if (data.kind === 'hosts') {
+    const sections: string[] = [];
+    if (Array.isArray(data.allowEntries) && data.allowEntries.length > 0) {
+      sections.push(
+        renderTable(
+          ['hosts.allow 编号', '服务', '来源网段'],
+          data.allowEntries.map((e) => [String(e.index), e.service, e.hosts]),
+          { noColor: opts.noColor },
+        ),
+      );
+    }
+    if (Array.isArray(data.denyEntries) && data.denyEntries.length > 0) {
+      sections.push(
+        renderTable(
+          ['hosts.deny 编号', '服务', '来源网段'],
+          data.denyEntries.map((e) => [String(e.index), e.service, e.hosts]),
+          { noColor: opts.noColor },
+        ),
+      );
+    }
+    return sections.join('\n\n');
+  }
+  if (data.kind === 'ipset' && Array.isArray(data.ipsets) && data.ipsets.length > 0) {
+    return renderTable(
+      ['集合名', '类型', '条目数', '条目预览'],
+      data.ipsets.map((s) => [s.name, s.type, String(s.entries.length), s.entries.join(', ') || '-']),
+      { noColor: opts.noColor },
+    );
+  }
+  return '';
+}
+
+function formatSecCertTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
+  const data = result.data as { certs?: CertInspectEntry[] } | undefined;
+  if (!data || !Array.isArray(data.certs) || data.certs.length === 0) {
+    return '';
+  }
+  return renderTable(
+    ['证书路径', '状态', '剩余天数', 'Subject', '到期时间'],
+    data.certs.map((c) => [
+      c.path,
+      c.severity.toUpperCase(),
+      String(c.daysLeft),
+      c.subject || '-',
+      c.expiresAt,
+    ]),
+    { noColor: opts.noColor },
+  );
 }
 
 /**
@@ -673,6 +819,184 @@ export const COMMANDS: RegistryCommand[] = [
       });
     },
     formatTable: formatNetProbeTable,
+  },
+  {
+    id: 'sec.fw',
+    group: 'sec',
+    name: 'fw',
+    title: '防火墙状态与端口管理',
+    description: '防火墙总览 (firewalld/ufw/iptables兜底)、开放端口与 SELinux/AppArmor 状态',
+    mode: 'write',
+    command: 'ant-eyes sec fw',
+    options: [
+      { flags: '--action <action>', description: '操作类型 (status | open | close)', choices: ['status', 'open', 'close'] },
+      { flags: '--port <spec>', description: '端口或端口段 (如 80 或 8000-8010)' },
+      { flags: '--proto <proto>', description: '传输协议 (tcp | udp)', choices: ['tcp', 'udp'] },
+      { flags: '--temporary', description: '仅临时生效 (不写入永久规则)' },
+    ],
+    run: (opts) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      return runSecFw({
+        ...opts,
+        action: strOpt(raw.action) as FirewallAction | undefined,
+        port: strOpt(raw.port),
+        proto: strOpt(raw.proto) as TransportProto | undefined,
+        temporary: raw.temporary === true ? true : undefined,
+      });
+    },
+    formatTable: formatSecFwTable,
+  },
+  {
+    id: 'sec.rich',
+    group: 'sec',
+    name: 'rich',
+    title: '防火墙富规则管理',
+    description: '源 IP/CIDR 允许或拒绝、端口转发、连接限速、自定义规则与按编号删除',
+    mode: 'write',
+    command: 'ant-eyes sec rich',
+    options: [
+      { flags: '--action <action>', description: '操作类型 (list | add | delete)', choices: ['list', 'add', 'delete'] },
+      {
+        flags: '--kind <kind>',
+        description: '富规则类型 (allow-src | deny-src | forward-port | rate-limit | custom)',
+        choices: ['allow-src', 'deny-src', 'forward-port', 'rate-limit', 'custom'],
+      },
+      { flags: '--cidr <cidr>', description: '来源 IP 或 CIDR 网段' },
+      { flags: '--port <spec>', description: '目标端口或端口段' },
+      { flags: '--to-port <port>', description: '端口转发的目标端口' },
+      { flags: '--to-addr <ip>', description: '端口转发的目标 IP' },
+      { flags: '--proto <proto>', description: '传输协议 (tcp | udp)', choices: ['tcp', 'udp'] },
+      { flags: '--limit <rate>', description: '连接速率限制 (如 10/m)' },
+      { flags: '--rule <raw>', description: '自定义原始富规则字符串' },
+      { flags: '--index <n>', description: '按编号删除富规则 (>= 1)' },
+    ],
+    run: (opts) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      return runSecRich({
+        ...opts,
+        action: strOpt(raw.action) as RichAction | undefined,
+        kind: strOpt(raw.kind) as RichRuleKind | undefined,
+        cidr: strOpt(raw.cidr),
+        port: strOpt(raw.port),
+        toPort: strOpt(raw.toPort),
+        toAddr: strOpt(raw.toAddr),
+        proto: strOpt(raw.proto) as TransportProto | undefined,
+        limit: strOpt(raw.limit),
+        rule: strOpt(raw.rule),
+        index: parseNumOpt(raw.index),
+      });
+    },
+    formatTable: formatSecRichTable,
+  },
+  {
+    id: 'sec.whitelist',
+    group: 'sec',
+    name: 'whitelist',
+    title: '端口白名单与 IP 封禁',
+    description: '按端口维护来源 IP/CIDR 白名单 (SSH 防锁死) 及恶意 IP 快捷封禁/解封',
+    mode: 'write',
+    command: 'ant-eyes sec whitelist',
+    arguments: [
+      { syntax: '[action]', description: '快捷操作 (ban | unban)' },
+      { syntax: '[ip]', description: '目标 IP 或 CIDR (配合 ban / unban)' },
+    ],
+    options: [
+      { flags: '--port <num>', description: '白名单保护的目标端口号 (1-65535)' },
+      { flags: '--proto <proto>', description: '传输协议 (tcp | udp)', choices: ['tcp', 'udp'] },
+      { flags: '--cidrs <list>', description: '允许访问的源 IP/CIDR 列表 (逗号分隔)' },
+    ],
+    run: (opts, ...args) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      return runSecWhitelist({
+        ...opts,
+        action: strOpt(args[0]) as WhitelistAction | undefined,
+        ip: strOpt(args[1]),
+        port: strOpt(raw.port),
+        proto: strOpt(raw.proto) as TransportProto | undefined,
+        cidrs: strOpt(raw.cidrs),
+      });
+    },
+    formatTable: formatSecWhitelistTable,
+  },
+  {
+    id: 'sec.acl',
+    group: 'sec',
+    name: 'acl',
+    title: '网络分组与文件 ACL',
+    description: 'firewalld ipset、TCP Wrappers (hosts.allow/deny) 与 POSIX ACL (getfacl/setfacl)',
+    mode: 'write',
+    command: 'ant-eyes sec acl',
+    options: [
+      { flags: '--kind <kind>', description: 'ACL 类型 (ipset | hosts | posix)', choices: ['ipset', 'hosts', 'posix'] },
+      {
+        flags: '--action <action>',
+        description: '操作类型 (list | create | add | remove | delete | bind | grant | revoke)',
+        choices: ['list', 'create', 'add', 'remove', 'delete', 'bind', 'grant', 'revoke'],
+      },
+      { flags: '--name <name>', description: 'ipset 集合名称' },
+      { flags: '--type <type>', description: 'ipset 类型 (hash:net | hash:ip | hash:mac)', choices: ['hash:net', 'hash:ip', 'hash:mac'] },
+      { flags: '--entry <entry>', description: 'ipset IP/CIDR 或 POSIX ACL 条目 (如 u:app:r-x)' },
+      { flags: '--policy <policy>', description: 'ipset 绑定策略 (accept | reject | drop)', choices: ['accept', 'reject', 'drop'] },
+      { flags: '--wrapper <file>', description: 'TCP Wrappers 文件 (allow | deny)', choices: ['allow', 'deny'] },
+      { flags: '--service <svc>', description: 'TCP Wrappers 服务名 (如 sshd / ALL)' },
+      { flags: '--hosts <spec>', description: 'TCP Wrappers 来源主机/网段' },
+      { flags: '--index <n>', description: '按编号删除 TCP Wrappers 规则 (>= 1)' },
+      { flags: '--path <targetPath>', description: 'POSIX ACL 目标文件或目录路径' },
+      { flags: '--recursive', description: '递归应用 POSIX ACL (-R，需二次确认)' },
+    ],
+    run: (opts) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      return runSecAcl({
+        ...opts,
+        kind: strOpt(raw.kind) as AclKind | undefined,
+        action: strOpt(raw.action) as AclAction | undefined,
+        name: strOpt(raw.name),
+        ipsetType: strOpt(raw.type) as 'hash:net' | 'hash:ip' | 'hash:mac' | undefined,
+        entry: strOpt(raw.entry),
+        policy: strOpt(raw.policy) as 'accept' | 'reject' | 'drop' | undefined,
+        wrapper: strOpt(raw.wrapper) as 'allow' | 'deny' | undefined,
+        service: strOpt(raw.service),
+        hosts: strOpt(raw.hosts),
+        index: parseNumOpt(raw.index),
+        targetPath: strOpt(raw.path),
+        recursive: raw.recursive === true ? true : undefined,
+      });
+    },
+    formatTable: formatSecAclTable,
+  },
+  {
+    id: 'sec.cert',
+    group: 'sec',
+    name: 'cert',
+    title: 'SSL 证书巡检与 Certbot',
+    description: '本地 SSL 证书到期扫描 (<30d WARN / <7d CRIT) 与 Certbot 安装/签发/续期',
+    mode: 'write',
+    command: 'ant-eyes sec cert',
+    options: [
+      {
+        flags: '--action <action>',
+        description: '操作类型 (scan | install | issue | renew | check-timer)',
+        choices: ['scan', 'install', 'issue', 'renew', 'check-timer'],
+      },
+      { flags: '--path <certFile>', description: '额外扫描的证书文件路径' },
+      { flags: '--domain <domain>', description: '申请证书的域名 (逗号分隔)' },
+      { flags: '--email <email>', description: 'Certbot 通知邮箱' },
+      { flags: '--method <method>', description: '验证方式 (nginx | standalone | webroot)', choices: ['nginx', 'standalone', 'webroot'] },
+      { flags: '--webroot <dir>', description: 'webroot 验证根目录' },
+    ],
+    run: (opts) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      return runSecCert({
+        ...opts,
+        action: strOpt(raw.action) as CertAction | undefined,
+        certPath: strOpt(raw.path),
+        domain: strOpt(raw.domain),
+        email: strOpt(raw.email),
+        method: strOpt(raw.method) as CertIssueMethod | undefined,
+        webroot: strOpt(raw.webroot),
+      });
+    },
+    formatTable: formatSecCertTable,
   },
 ];
 

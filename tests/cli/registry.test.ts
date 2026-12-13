@@ -83,6 +83,17 @@ describe('command registry (TOP_GROUPS, COMMANDS, helpers)', () => {
       'net.probe',
     ]);
     expect(findCommandByCliString('ant-eyes net probe 127.0.0.1:80 --dns 8.8.8.8')?.id).toBe('net.probe');
+
+    const secCmds = getCommandsByGroup('sec');
+    expect(secCmds.map((c) => c.id)).toEqual([
+      'sec.fw',
+      'sec.rich',
+      'sec.whitelist',
+      'sec.acl',
+      'sec.cert',
+    ]);
+    expect(findCommandByCliString('ant-eyes sec whitelist ban 1.2.3.4')?.id).toBe('sec.whitelist');
+    expect(findCommandByCliString('ant-eyes sec fw --action open --port 80')?.id).toBe('sec.fw');
   });
 });
 
@@ -299,6 +310,50 @@ describe('CLI program builder and dispatch', () => {
       '127.0.0.1:80',
     );
     probeSpy.mockRestore();
+
+    const wlEntry = findCommandById('sec.whitelist')!;
+    const wlSpy = vi.spyOn(wlEntry, 'run').mockResolvedValue({
+      title: 'mock',
+      summary: 'mock',
+      data: {},
+      findings: [],
+      nextSteps: [],
+    });
+    const wlCode = await runCli(
+      ['node', 'ant-eyes', 'sec', 'whitelist', 'ban', '1.2.3.4', '--dry-run'],
+      { writeOut: () => {}, writeErr: () => {} },
+    );
+    expect(wlCode).toBe(0);
+    expect(wlSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ dryRun: true }),
+      'ban',
+      '1.2.3.4',
+    );
+    wlSpy.mockRestore();
+
+    const fwEntry = findCommandById('sec.fw')!;
+    const fwSpy = vi.spyOn(fwEntry, 'run').mockResolvedValue({
+      title: 'mock',
+      summary: 'mock',
+      data: {},
+      findings: [],
+      nextSteps: [],
+    });
+    const fwCode = await runCli(
+      ['node', 'ant-eyes', 'sec', 'fw', '--action', 'open', '--port', '8000-8010', '--proto', 'tcp', '--temporary', '--dry-run'],
+      { writeOut: () => {}, writeErr: () => {} },
+    );
+    expect(fwCode).toBe(0);
+    expect(fwSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        action: 'open',
+        port: '8000-8010',
+        proto: 'tcp',
+        temporary: true,
+        dryRun: true,
+      }),
+    );
+    fwSpy.mockRestore();
   });
 
   it('displays help cleanly with exit code 0 and rejects unknown subcommands with non-zero exit code', async () => {

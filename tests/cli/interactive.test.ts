@@ -119,11 +119,28 @@ describe('interactive home and group menus', () => {
     expect(mockOutro).toHaveBeenCalledTimes(1);
   });
 
-  it('handles unpopulated group menu (e.g. sec) gracefully without crashing', async () => {
+  it('handles unpopulated group menu (e.g. install) gracefully without crashing', async () => {
     const { startInteractiveGroup } = await import('../../src/interactive.js');
 
-    await startInteractiveGroup('sec', { noColor: true });
+    await startInteractiveGroup('install', { noColor: true });
     expect(mockNote).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders [修改] badges for sec submenu commands (fw, rich, whitelist, acl, cert) and exits cleanly on cancel', async () => {
+    const { startInteractiveGroup } = await import('../../src/interactive.js');
+    mockSelect.mockResolvedValueOnce(CANCEL_SYM);
+
+    await startInteractiveGroup('sec', { noColor: true });
+    expect(mockSelect).toHaveBeenCalledTimes(1);
+    const secMenuArg = mockSelect.mock.calls[0][0] as {
+      options: { value: string; label: string }[];
+    };
+    const labels = secMenuArg.options.map((o) => o.label);
+    expect(labels.some((l) => l.includes('fw') && l.includes('[修改]'))).toBe(true);
+    expect(labels.some((l) => l.includes('rich') && l.includes('[修改]'))).toBe(true);
+    expect(labels.some((l) => l.includes('whitelist') && l.includes('[修改]'))).toBe(true);
+    expect(labels.some((l) => l.includes('acl') && l.includes('[修改]'))).toBe(true);
+    expect(labels.some((l) => l.includes('cert') && l.includes('[修改]'))).toBe(true);
   });
 
   it('renders [只读] badges for net submenu commands (info, arp, ports, probe) and exits cleanly on cancel', async () => {

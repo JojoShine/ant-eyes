@@ -13,7 +13,11 @@ import {
   runOpsIo,
 } from '../../../src/modules/ops/io.js';
 import { parseAuthLog, runOpsAudit } from '../../../src/modules/ops/audit.js';
-import { evaluateThreatSnapshot, runOpsThreat } from '../../../src/modules/ops/threat.js';
+import {
+  evaluateThreatSnapshot,
+  isSuspiciousThreatProcess,
+  runOpsThreat,
+} from '../../../src/modules/ops/threat.js';
 
 const tempDirs: string[] = [];
 
@@ -474,6 +478,122 @@ describe('ops/threat: strictly read-only miner, hidden execution, fake kworker &
     expect(findings.filter((f) => f.severity === 'warn')).toEqual([]);
     expect(findings).toHaveLength(1);
     expect(findings[0].severity).toBe('ok');
+  });
+
+  it('flags Linux 15-char truncated fake kernel-thread comm and argv[0]-only [kworker/...] spoofing while keeping real ppid=2 threads clean', () => {
+    const { findings: spoofFindings } = evaluateThreatSnapshot({
+      processes: [
+        // 15-char Linux TASK_COMM_LEN-1 truncation of "[kworker/u16:10]" -> "[kworker/u16:10"
+        { pid: 801, ppid: 1, cpu: 15, comm: '[kworker/u16:10', cmdline: '/usr/bin/python3 -c pass' },
+        // argv[0]-only spoofing without prctl(PR_SET_NAME)
+        { pid: 802, ppid: 1, cpu: 10, comm: 'python3', cmdline: '[kworker/0:1-events] --daemon' },
+      ],
+      connections: [],
+      crontabs: [],
+    });
+
+    const critFindings = spoofFindings.filter((f) => f.severity === 'crit');
+    expect(critFindings).toHaveLength(2);
+    expect(critFindings.some((f) => f.detail.includes('801') && f.detail.includes('[kworker/u16:10'))).toBe(true);
+    expect(critFindings.some((f) => f.detail.includes('802') && f.detail.includes('[kworker/0:1-events]'))).toBe(true);
+
+    // Genuine kernel threads with ppid=2 or pid=2 remain excluded even when 15-char truncated
+    const { findings: cleanKthreadFindings } = evaluateThreatSnapshot({
+      processes: [
+        { pid: 2, ppid: 0, cpu: 0, comm: '[kthreadd]', cmdline: '' },
+        { pid: 803, ppid: 2, cpu: 0, comm: '[kworker/u16:10', cmdline: '[kworker/u16:10]' },
+      ],
+      connections: [],
+      crontabs: [],
+    });
+    expect(cleanKthreadFindings.filter((f) => f.severity === 'crit')).toEqual([]);
+    expect(cleanKthreadFindings.filter((f) => f.severity === 'warn')).toEqual([]);
+
+    expect(
+      isSuspiciousThreatProcess({
+        pid: 801,
+        ppid: 1,
+        cpu: 15,
+        comm: '[kworker/u16:10',
+        cmdline: '/usr/bin/python3 -c pass',
+      }),
+    ).toBe(true);
+    expect(
+      isSuspiciousThreatProcess({
+        pid: 802,
+        ppid: 1,
+        cpu: 10,
+        comm: 'python3',
+        cmdline: '[kworker/0:1-events] --daemon',
+      }),
+    ).toBe(true);
+    expect(
+      isSuspiciousThreatProcess({
+        pid: 803,
+        ppid: 2,
+        cpu: 0,
+        comm: '[kworker/u16:10',
+        cmdline: '[kworker/u16:10]',
+      }),
+    ).toBe(false);
+  });
+
+  it('scans >1500 entries in SUID scan dirs and prevents symlinks/directories from consuming regular-file budget', async () => {
+    const dir = await makeTempDir('ant-eyes-suid-');
+    const suidDir1 = path.join(dir, 'bin-many');
+    await fs.mkdir(suidDir1, { recursive: true });
+
+    // Create 1550 normal files before a SUID binary to prove default maxPerDir exceeds 1500
+    await Promise.all(
+      Array.from({ length: 1550 }, (_, i) =>
+        fs.writeFile(path.join(suidDir1, `a_${String(i).padStart(4, '0')}`), ''),
+      ),
+    );
+    const lateSuid = path.join(suidDir1, 'zzz_late_suid');
+    await fs.writeFile(lateSuid, '');
+    await fs.chmod(lateSuid, 0o4755);
+
+    const resDefaultLimit = await runOpsThreat({
+      procDir: path.join(dir, 'empty-proc'),
+      ldPreloadPath: path.join(dir, 'missing-preload'),
+      crontabFiles: [],
+      cronDirs: [],
+      systemdDir: path.join(dir, 'missing-systemd'),
+      authorizedKeyPaths: [],
+      suidScanDirs: [suidDir1],
+      commandExistsFn: async () => false,
+    });
+    expect(resDefaultLimit.data.suidBinaries?.some((s) => s.path === lateSuid)).toBe(true);
+    expect(resDefaultLimit.findings.some((f) => f.severity === 'warn' && f.detail.includes(lateSuid))).toBe(true);
+
+    // Now test budget accounting: 10 symlinks + 5 subdirs must NOT consume suidMaxPerDir=2 regular-file budget
+    const suidDir2 = path.join(dir, 'bin-links');
+    await fs.mkdir(suidDir2, { recursive: true });
+    for (let i = 0; i < 10; i++) {
+      await fs.symlink('/usr/bin/true', path.join(suidDir2, `00_link_${i}`));
+    }
+    for (let i = 0; i < 5; i++) {
+      await fs.mkdir(path.join(suidDir2, `01_dir_${i}`));
+    }
+    const suidA = path.join(suidDir2, 'zz_suid_a');
+    const suidB = path.join(suidDir2, 'zz_suid_b');
+    await fs.writeFile(suidA, '');
+    await fs.writeFile(suidB, '');
+    await fs.chmod(suidA, 0o4755);
+    await fs.chmod(suidB, 0o4755);
+
+    const resBudget = await runOpsThreat({
+      procDir: path.join(dir, 'empty-proc'),
+      ldPreloadPath: path.join(dir, 'missing-preload'),
+      crontabFiles: [],
+      cronDirs: [],
+      systemdDir: path.join(dir, 'missing-systemd'),
+      authorizedKeyPaths: [],
+      suidScanDirs: [suidDir2],
+      suidMaxPerDir: 2,
+      commandExistsFn: async () => false,
+    });
+    expect(resBudget.data.suidBinaries?.map((s) => s.path).sort()).toEqual([suidA, suidB].sort());
   });
 
   it('runs runOpsThreat strictly read-only without invoking kill/unlink/rm', async () => {

@@ -74,6 +74,7 @@ export interface OpsThreatOptions extends GlobalOptions {
   systemdDir?: string;
   authorizedKeyPaths?: string[];
   suidScanDirs?: string[];
+  suidMaxPerDir?: number;
   nowMs?: number;
   runner?: CommandRunner;
   commandExistsFn?: (bin: string) => Promise<boolean>;
@@ -129,6 +130,7 @@ const STANDARD_SUID_NAMES = new Set([
 
 const SUSPICIOUS_EXEC_PREFIX_RE = /^(?:\/tmp|\/dev\/shm|\/var\/tmp)\//;
 const FAKE_KTHREAD_RE = /^\[.+\]$/;
+const TRUNCATED_KTHREAD_RE = /^\[.+/;
 const MINER_KEYWORD_RE =
   /(?:\b(?:xmrig|minerd|cpuminer|kdevtmpfsi|kinsing|moneroocean|nanominer)\b|stratum\+(?:tcp|ssl)|--donate-level\b|--coin\b)/i;
 export const THREAT_POOL_PORTS = new Set([3333, 4444, 5555, 7777, 14444, 33333]);
@@ -150,6 +152,26 @@ function extractExecutableToken(cmdline: string): string {
   return first.replace(/["']/g, '');
 }
 
+function matchFakeKernelThread(
+  p: ThreatProcessEntry,
+  cleanComm: string,
+  cmdBin: string,
+): string | null {
+  if (p.ppid === 2 || p.pid === 2) {
+    return null;
+  }
+  if (
+    FAKE_KTHREAD_RE.test(cleanComm) ||
+    (cleanComm.length === 15 && TRUNCATED_KTHREAD_RE.test(cleanComm))
+  ) {
+    return cleanComm;
+  }
+  if (FAKE_KTHREAD_RE.test(cmdBin)) {
+    return cmdBin;
+  }
+  return null;
+}
+
 /** Check whether a process triggers any suspicious-process or miner-keyword rule. */
 export function isSuspiciousThreatProcess(p: ThreatProcessEntry): boolean {
   const cleanComm = sanitizeTerminalText(p.comm);
@@ -162,7 +184,7 @@ export function isSuspiciousThreatProcess(p: ThreatProcessEntry): boolean {
     /\(deleted\)\s*$/i.test(cleanExe) ||
     SUSPICIOUS_EXEC_PREFIX_RE.test(exeNoDeleted) ||
     SUSPICIOUS_EXEC_PREFIX_RE.test(cmdBin) ||
-    (FAKE_KTHREAD_RE.test(cleanComm) && p.ppid !== 2 && p.pid !== 2) ||
+    matchFakeKernelThread(p, cleanComm, cmdBin) !== null ||
     MINER_KEYWORD_RE.test(`${cleanComm} ${cleanCmdline}`)
   );
 }
@@ -256,11 +278,12 @@ export function evaluateThreatSnapshot(snapshot: ThreatSnapshot): {
       addNextStep(`排查临时目录启动进程 PID ${p.pid}`, `ls -l /proc/${p.pid}/exe`);
     }
 
-    // 1d. Fake kernel thread: comm matches /^\[.+\]$/ AND ppid !== 2 AND pid !== 2 (HIGH / crit)
-    if (FAKE_KTHREAD_RE.test(cleanComm) && p.ppid !== 2 && p.pid !== 2) {
+    // 1d. Fake kernel thread (incl. Linux 15-char comm truncation and argv[0]-only spoofing) with ppid !== 2 && pid !== 2 (HIGH / crit)
+    const fakeKthreadLabel = matchFakeKernelThread(p, cleanComm, cmdBin);
+    if (fakeKthreadLabel) {
       findings.push({
         severity: 'crit',
-        title: `疑似伪装内核线程进程 ${cleanComm} (PID ${p.pid}, PPID=${p.ppid} != 2)`,
+        title: `疑似伪装内核线程进程 ${fakeKthreadLabel} (PID ${p.pid}, PPID=${p.ppid} != 2)`,
         detail: `${evidence}`,
         nextCommand: hintCmd,
       });
@@ -723,9 +746,11 @@ async function collectAuthorizedKeys(
   return out;
 }
 
-async function collectSuidBinaries(scanDirs: string[]): Promise<ThreatSuidBinaryEntry[]> {
+async function collectSuidBinaries(
+  scanDirs: string[],
+  maxPerDir = 20_000,
+): Promise<ThreatSuidBinaryEntry[]> {
   const found: ThreatSuidBinaryEntry[] = [];
-  const maxPerDir = 1500;
 
   for (const dir of scanDirs) {
     let entries: import('node:fs').Dirent[];
@@ -737,13 +762,13 @@ async function collectSuidBinaries(scanDirs: string[]): Promise<ThreatSuidBinary
 
     let checked = 0;
     for (const entry of entries) {
+      if (!entry.isFile()) {
+        continue;
+      }
       if (checked >= maxPerDir) {
         break;
       }
       checked++;
-      if (!entry.isFile()) {
-        continue;
-      }
       const fullPath = path.join(dir, entry.name);
       try {
         const st = await fs.lstat(fullPath);
@@ -795,7 +820,7 @@ export async function runOpsThreat(
       readTextSafe(ldPreloadPath, opts.readFileFn),
       collectSystemdServices(systemdDir),
       collectAuthorizedKeys(opts.authorizedKeyPaths, opts.readFileFn),
-      collectSuidBinaries(suidScanDirs),
+      collectSuidBinaries(suidScanDirs, opts.suidMaxPerDir),
     ]);
 
   const connections =

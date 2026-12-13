@@ -113,6 +113,8 @@ describe('interactive home and group menus', () => {
     ]);
     expect(selectArg.options[0].label).toMatch(/^1\./);
     expect(selectArg.options[4].label).toMatch(/^5\./);
+    expect(selectArg.options[5].value).toBe('__guide__');
+    expect(selectArg.options[5].label).toContain('故障场景速查向导 (guide)');
     expect(mockOutro).toHaveBeenCalledTimes(1);
   });
 
@@ -158,7 +160,7 @@ describe('interactive home and group menus', () => {
     const labels = installMenuArg.options.map((o) => o.label);
     expect(labels.some((l) => l.includes('ls') && l.includes('[只读]'))).toBe(true);
     expect(labels.some((l) => l.includes('manage') && l.includes('[修改]'))).toBe(true);
-    for (const svc of ['redis', 'postgresql', 'mysql', 'mongodb', 'minio', 'rustfs', 'kafka', 'rabbitmq']) {
+    for (const svc of ['redis', 'postgresql', 'mysql', 'mongodb', 'minio', 'rustfs', 'kafka', 'rabbitmq', 'docker', 'nginx', 'nvm', 'python']) {
       expect(labels.some((l) => l.includes(svc) && l.includes('[修改]'))).toBe(true);
     }
   });

@@ -53,6 +53,23 @@ import {
   runInstallManage,
   type ComposeManageAction,
 } from './modules/install/compose/engine.js';
+import {
+  runInstallDocker,
+  validateDockerVersion,
+  type DockerRepoMirror,
+} from './modules/install/native/docker.js';
+import {
+  runInstallNginx,
+  validateNginxVersion,
+  type NginxInstallSource,
+} from './modules/install/native/nginx.js';
+import {
+  runInstallNvm,
+  runInstallPython,
+  validateNodeVersion,
+  validatePythonVersion,
+} from './modules/install/native/runtime.js';
+import { validateHttpUrl } from './modules/install/native/common.js';
 
 /** Real-time host status snapshot displayed in the interactive top bar. */
 export interface HeaderSnapshot {
@@ -1474,6 +1491,228 @@ async function runInteractiveInstallCompose(
   });
 }
 
+async function runInteractiveInstallDocker(
+  globalOpts: GlobalOptions,
+  confirmFn: ((msg: string) => Promise<boolean>) | undefined,
+): Promise<ModuleResult<unknown> | null> {
+  const repoMirror = await select({
+    message: '本机安装 Docker Engine — 请选择 Docker CE 软件包国内镜像源:',
+    options: [
+      { value: 'aliyun', label: '阿里云镜像 (mirrors.aliyun.com，推荐)' },
+      { value: 'tuna', label: '清华大学镜像 (mirrors.tuna.tsinghua.edu.cn)' },
+      { value: 'back', label: '← 返回上级菜单' },
+    ],
+  });
+  if (isCancel(repoMirror) || repoMirror === 'back') {
+    return null;
+  }
+
+  const versionIn = await text({
+    message: '可选：指定 Docker CE 版本号 (直接回车安装最新稳定版):',
+    defaultValue: '',
+    placeholder: '26.1.4',
+    validate: (val) => {
+      const t = safeTrim(val);
+      if (!t) return undefined;
+      try {
+        validateDockerVersion(t);
+        return undefined;
+      } catch (err) {
+        return err instanceof Error ? err.message : '版本号格式不合法';
+      }
+    },
+  });
+  if (isCancel(versionIn)) {
+    return null;
+  }
+
+  const mirrorIn = await text({
+    message: '可选：配置 daemon.json registry-mirrors 镜像加速地址 (逗号分隔多个 URL，回车跳过):',
+    defaultValue: '',
+    placeholder: 'https://docker.m.daocloud.io',
+    validate: (val) => {
+      const t = safeTrim(val);
+      if (!t) return undefined;
+      try {
+        for (const item of t.split(',')) {
+          validateHttpUrl(item.trim(), 'registry mirror URL');
+        }
+        return undefined;
+      } catch (err) {
+        return err instanceof Error ? err.message : '镜像加速 URL 无效';
+      }
+    },
+  });
+  if (isCancel(mirrorIn)) {
+    return null;
+  }
+
+  const mirrorTrimmed = safeTrim(mirrorIn);
+  const mirrorNormalized = mirrorTrimmed
+    ? mirrorTrimmed.split(',').map((s) => s.trim()).join(',')
+    : undefined;
+
+  return runInstallDocker({
+    ...globalOpts,
+    repoMirror: repoMirror as DockerRepoMirror,
+    version: safeTrim(versionIn) || undefined,
+    mirror: mirrorNormalized,
+    confirm: confirmFn,
+  });
+}
+
+async function runInteractiveInstallNginx(
+  globalOpts: GlobalOptions,
+  confirmFn: ((msg: string) => Promise<boolean>) | undefined,
+): Promise<ModuleResult<unknown> | null> {
+  const source = await select({
+    message: '本机安装 Nginx (零覆盖保护) — 请选择安装源:',
+    options: [
+      { value: 'distro', label: 'distro — 操作系统默认软件源稳定版 (推荐)' },
+      { value: 'official', label: 'official — Nginx 官方仓库源 (可选 1.24 / 1.26 等版本)' },
+      { value: 'back', label: '← 返回上级菜单' },
+    ],
+  });
+  if (isCancel(source) || source === 'back') {
+    return null;
+  }
+
+  const verIn = await text({
+    message: '可选：指定 Nginx 主次版本号 (直接回车安装默认版本):',
+    defaultValue: '',
+    placeholder: '1.26',
+    validate: (val) => {
+      const t = safeTrim(val);
+      if (!t) return undefined;
+      try {
+        validateNginxVersion(t);
+        return undefined;
+      } catch (err) {
+        return err instanceof Error ? err.message : '请输入合法版本号 (如 1.24 或 1.26)';
+      }
+    },
+  });
+  if (isCancel(verIn)) {
+    return null;
+  }
+
+  return runInstallNginx({
+    ...globalOpts,
+    source: source as NginxInstallSource,
+    version: safeTrim(verIn) || undefined,
+    confirm: confirmFn,
+  });
+}
+
+async function runInteractiveInstallNvm(
+  globalOpts: GlobalOptions,
+  confirmFn: ((msg: string) => Promise<boolean>) | undefined,
+): Promise<ModuleResult<unknown> | null> {
+  const verChoice = await select({
+    message: '安装/配置 nvm 与 Node.js — 请选择目标 Node 版本:',
+    options: [
+      { value: '20', label: 'Node.js 20 LTS (默认推荐)' },
+      { value: '22', label: 'Node.js 22 LTS' },
+      { value: 'lts/*', label: '最新 LTS (lts/*)' },
+      { value: '__custom__', label: '手动输入其他版本号' },
+      { value: 'back', label: '← 返回上级菜单' },
+    ],
+  });
+  if (isCancel(verChoice) || verChoice === 'back') {
+    return null;
+  }
+
+  let nodeVersion: string = verChoice;
+  if (verChoice === '__custom__') {
+    const customIn = await text({
+      message: '请输入 Node.js 版本 (如 20 / 22.11.0 / lts/*):',
+      initialValue: '20',
+      validate: (val) => {
+        try {
+          validateNodeVersion(safeTrim(val));
+          return undefined;
+        } catch (err) {
+          return err instanceof Error ? err.message : 'Node 版本格式无效';
+        }
+      },
+    });
+    if (isCancel(customIn)) {
+      return null;
+    }
+    nodeVersion = safeTrim(customIn);
+  }
+
+  return runInstallNvm({
+    ...globalOpts,
+    nodeVersion,
+    confirm: confirmFn,
+  });
+}
+
+async function runInteractiveInstallPython(
+  globalOpts: GlobalOptions,
+  confirmFn: ((msg: string) => Promise<boolean>) | undefined,
+): Promise<ModuleResult<unknown> | null> {
+  const verIn = await text({
+    message: '可选：指定 Python 3 版本 (直接回车检测/使用系统默认 Python 3):',
+    defaultValue: '',
+    placeholder: '3.11',
+    validate: (val) => {
+      const t = safeTrim(val);
+      if (!t) return undefined;
+      try {
+        validatePythonVersion(t);
+        return undefined;
+      } catch (err) {
+        return err instanceof Error ? err.message : 'Python 版本格式无效';
+      }
+    },
+  });
+  if (isCancel(verIn)) {
+    return null;
+  }
+
+  const mirrorChoice = await select({
+    message: '请选择 pip 国内加速镜像源:',
+    options: [
+      { value: 'aliyun', label: '阿里云 PyPI 镜像 (mirrors.aliyun.com，推荐)' },
+      { value: 'tuna', label: '清华大学 PyPI 镜像 (pypi.tuna.tsinghua.edu.cn)' },
+      { value: '__custom__', label: '手动输入其他 PyPI 镜像 URL' },
+      { value: 'back', label: '← 取消返回' },
+    ],
+  });
+  if (isCancel(mirrorChoice) || mirrorChoice === 'back') {
+    return null;
+  }
+
+  let pipMirror: string = mirrorChoice;
+  if (mirrorChoice === '__custom__') {
+    const customMirror = await text({
+      message: '请输入 PyPI 镜像 URL (http:// 或 https://):',
+      placeholder: 'https://mirrors.aliyun.com/pypi/simple/',
+      validate: (val) => {
+        try {
+          validateHttpUrl(safeTrim(val), 'pip mirror URL');
+          return undefined;
+        } catch (err) {
+          return err instanceof Error ? err.message : 'PyPI 镜像 URL 无效';
+        }
+      },
+    });
+    if (isCancel(customMirror)) {
+      return null;
+    }
+    pipMirror = safeTrim(customMirror);
+  }
+
+  return runInstallPython({
+    ...globalOpts,
+    version: safeTrim(verIn) || undefined,
+    pipMirror,
+    confirm: confirmFn,
+  });
+}
+
 async function executeEntryInteractively(
   entry: RegistryCommand,
   globalOpts: GlobalOptions,
@@ -1516,6 +1755,14 @@ async function executeEntryInteractively(
       return runInteractiveOpsIo(globalOpts, confirmFn);
     case 'install.manage':
       return runInteractiveInstallManage(globalOpts, confirmFn);
+    case 'install.docker':
+      return runInteractiveInstallDocker(globalOpts, confirmFn);
+    case 'install.nginx':
+      return runInteractiveInstallNginx(globalOpts, confirmFn);
+    case 'install.nvm':
+      return runInteractiveInstallNvm(globalOpts, confirmFn);
+    case 'install.python':
+      return runInteractiveInstallPython(globalOpts, confirmFn);
     default: {
       if (entry.mode === 'read') {
         const s = spinner();

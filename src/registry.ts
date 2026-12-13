@@ -81,6 +81,19 @@ import {
   type ComposeInstanceSummary,
   type ComposeManageAction,
 } from './modules/install/compose/engine.js';
+import {
+  runInstallDocker,
+  type DockerRepoMirror,
+} from './modules/install/native/docker.js';
+import {
+  runInstallNginx,
+  type NginxInstallSource,
+} from './modules/install/native/nginx.js';
+import {
+  runInstallNvm,
+  runInstallPython,
+} from './modules/install/native/runtime.js';
+import { runGuide } from './guide/scenarios.js';
 
 /** Metadata for one of the 5 top-level navigation groups. */
 export interface TopGroupMeta {
@@ -1633,6 +1646,110 @@ export const COMMANDS: RegistryCommand[] = [
     },
   },
   ...COMPOSE_SERVICE_NAMES.map(createComposeCommandEntry),
+  {
+    id: 'install.docker',
+    group: 'install',
+    name: 'docker',
+    title: '本机安装 Docker Engine',
+    description: '配置国内 Docker CE 软件源、daemon.json 日志限额/镜像加速并启动 Docker 服务',
+    mode: 'write',
+    command: 'ant-eyes install docker',
+    options: [
+      { flags: '--version <ver>', description: '指定 Docker CE 版本号 (如 26.1.4，省略则安装稳定最新版)' },
+      { flags: '--mirror <url>', description: '配置 daemon.json registry-mirrors 加速地址 (支持逗号分隔多个 http(s):// URL)' },
+      { flags: '--repo-mirror <provider>', description: 'Docker CE 软件包镜像源 (aliyun | tuna，默认 aliyun)', choices: ['aliyun', 'tuna'] },
+    ],
+    run: (opts) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      return runInstallDocker({
+        ...opts,
+        version: strOpt(raw.version),
+        mirror: strOpt(raw.mirror),
+        repoMirror: strOpt(raw.repoMirror) as DockerRepoMirror | undefined,
+      });
+    },
+  },
+  {
+    id: 'install.nginx',
+    group: 'install',
+    name: 'nginx',
+    title: '本机安装 Nginx (零覆盖)',
+    description: '支持系统源或 Nginx 官方源安装，检查 80/443 端口冲突，绝不覆盖现有业务配置',
+    mode: 'write',
+    command: 'ant-eyes install nginx',
+    options: [
+      { flags: '--version <ver>', description: '指定 Nginx 版本号 (如 1.24 或 1.26)' },
+      {
+        flags: '--source <source>',
+        description: '软件源类型 (distro 系统源 | official Nginx 官方源，默认 distro)',
+        choices: ['distro', 'official'],
+      },
+    ],
+    run: (opts) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      return runInstallNginx({
+        ...opts,
+        version: strOpt(raw.version),
+        source: strOpt(raw.source) as NginxInstallSource | undefined,
+      });
+    },
+  },
+  {
+    id: 'install.nvm',
+    group: 'install',
+    name: 'nvm',
+    title: '安装/配置 nvm 与 Node.js',
+    description: '配置 NVM_NODEJS_ORG_MIRROR 与 npmmirror 国内源，安装或切换 Node.js LTS 版本',
+    mode: 'write',
+    command: 'ant-eyes install nvm',
+    options: [
+      { flags: '--node-version <ver>', description: '指定 Node.js 版本 (默认 20，支持 lts / lts/* / v20 / 22.11.0)' },
+    ],
+    run: (opts) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      return runInstallNvm({
+        ...opts,
+        nodeVersion: strOpt(raw.nodeVersion),
+      });
+    },
+  },
+  {
+    id: 'install.python',
+    group: 'install',
+    name: 'python',
+    title: '安装 Python 3 与配置 pip 国内源',
+    description: '检测/安装 Python 3 与 pip3，并备份写入 Aliyun/TUNA pip.conf 国内源',
+    mode: 'write',
+    command: 'ant-eyes install python',
+    options: [
+      { flags: '--version <ver>', description: '指定 Python 3 版本 (如 3.11 / 3.12)' },
+      { flags: '--pip-mirror <url>', description: 'pip 国内镜像源 (aliyun | tuna 或完整 http(s):// URL，默认 aliyun)' },
+    ],
+    run: (opts) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      return runInstallPython({
+        ...opts,
+        version: strOpt(raw.version),
+        pipMirror: strOpt(raw.pipMirror),
+      });
+    },
+  },
+  {
+    id: 'guide',
+    group: 'guide',
+    name: 'guide',
+    title: '故障场景速查向导',
+    description: '按 5 类典型故障症状提供 2–3 步标准排查路径，支持回车串联执行',
+    mode: 'read',
+    command: 'ant-eyes guide',
+    arguments: [
+      {
+        syntax: '[scene]',
+        description: '场景 ID (port-unreachable | high-cpu-load | disk-io-full | security-incident | middleware-unreachable)',
+      },
+    ],
+    run: (opts, ...args) => runGuide(strOpt(args[0]), opts),
+  },
 ];
 
 /** Return all registered commands belonging to a top-level functional group. */

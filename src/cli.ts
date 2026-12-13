@@ -138,6 +138,7 @@ function registerCommandEntry(
       ...mergedRaw,
       ...globalOpts,
       ...(confirmFn ? { confirm: confirmFn } : {}),
+      ...(entry.group === 'guide' ? { isTTY, writeOut } : {}),
     } as GlobalOptions;
 
     const result = await entry.run(runOpts, ...positionalArgs);

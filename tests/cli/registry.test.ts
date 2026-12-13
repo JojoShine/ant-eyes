@@ -368,7 +368,107 @@ describe('CLI program builder and dispatch', () => {
       'install.rustfs',
       'install.kafka',
       'install.rabbitmq',
+      'install.docker',
+      'install.nginx',
+      'install.nvm',
+      'install.python',
     ]);
+    expect(findCommandById('guide')?.group).toBe('guide');
+
+    const dockerEntry = findCommandById('install.docker')!;
+    const dockerSpy = vi.spyOn(dockerEntry, 'run').mockResolvedValue({
+      title: 'mock',
+      summary: 'mock',
+      data: {},
+      findings: [],
+      nextSteps: [],
+    });
+    const dockerCode = await runCli(
+      ['node', 'ant-eyes', 'install', 'docker', '--version', '26.1.4', '--mirror', 'https://mirror.example.com', '--dry-run'],
+      { writeOut: () => {}, writeErr: () => {} },
+    );
+    expect(dockerCode).toBe(0);
+    expect(dockerSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        version: '26.1.4',
+        mirror: 'https://mirror.example.com',
+        dryRun: true,
+      }),
+    );
+    dockerSpy.mockRestore();
+
+    const nginxEntry = findCommandById('install.nginx')!;
+    const nginxSpy = vi.spyOn(nginxEntry, 'run').mockResolvedValue({
+      title: 'mock',
+      summary: 'mock',
+      data: {},
+      findings: [],
+      nextSteps: [],
+    });
+    const nginxCode = await runCli(
+      ['node', 'ant-eyes', 'install', 'nginx', '--source', 'official', '--version', '1.26', '--dry-run'],
+      { writeOut: () => {}, writeErr: () => {} },
+    );
+    expect(nginxCode).toBe(0);
+    expect(nginxSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        source: 'official',
+        version: '1.26',
+        dryRun: true,
+      }),
+    );
+    nginxSpy.mockRestore();
+
+    const nvmEntry = findCommandById('install.nvm')!;
+    const nvmSpy = vi.spyOn(nvmEntry, 'run').mockResolvedValue({
+      title: 'mock',
+      summary: 'mock',
+      data: {},
+      findings: [],
+      nextSteps: [],
+    });
+    const nvmCode = await runCli(
+      ['node', 'ant-eyes', 'install', 'nvm', '--node-version', '20', '--dry-run'],
+      { writeOut: () => {}, writeErr: () => {} },
+    );
+    expect(nvmCode).toBe(0);
+    expect(nvmSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        nodeVersion: '20',
+        dryRun: true,
+      }),
+    );
+    nvmSpy.mockRestore();
+
+    const pyEntry = findCommandById('install.python')!;
+    const pySpy = vi.spyOn(pyEntry, 'run').mockResolvedValue({
+      title: 'mock',
+      summary: 'mock',
+      data: {},
+      findings: [],
+      nextSteps: [],
+    });
+    const pyCode = await runCli(
+      ['node', 'ant-eyes', 'install', 'python', '--version', '3.11', '--pip-mirror', 'tuna', '--dry-run'],
+      { writeOut: () => {}, writeErr: () => {} },
+    );
+    expect(pyCode).toBe(0);
+    expect(pySpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        version: '3.11',
+        pipMirror: 'tuna',
+        dryRun: true,
+      }),
+    );
+    pySpy.mockRestore();
+
+    const guideOut: string[] = [];
+    const guideCode = await runCli(
+      ['node', 'ant-eyes', 'guide', 'port-unreachable', '--json'],
+      { isTTY: () => false, writeOut: (t) => guideOut.push(t), writeErr: () => {} },
+    );
+    expect(guideCode).toBe(0);
+    expect(JSON.parse(guideOut.join('\n')).id).toBe('port-unreachable');
     const redisEntry = findCommandById('install.redis')!;
     const redisSpy = vi.spyOn(redisEntry, 'run').mockResolvedValue({
       title: 'mock',

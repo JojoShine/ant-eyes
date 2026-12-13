@@ -406,6 +406,82 @@ describe('compose deployment engine, ls, and manage', () => {
     ).rejects.toThrow();
   });
 
+  it('aborts deployment without overwriting pre-existing .env or docker-compose.yml in a stopped instance directory', async () => {
+    const tmpRoot = await makeTempDir();
+    const instDir = path.join(tmpRoot, 'mysql-3306');
+    await fs.mkdir(instDir, { recursive: true });
+    const port = await findFreeEphemeralPort('127.0.0.1');
+
+    const originalSecret = 'Original$ecret!123';
+    const existingBundle = renderComposeBundle('mysql', {
+      version: '8.4',
+      port,
+      password: originalSecret,
+      instanceName: 'mysql-3306',
+      serviceDir: instDir,
+    });
+    const envPath = path.join(instDir, '.env');
+    await fs.writeFile(path.join(instDir, 'docker-compose.yml'), existingBundle.composeYaml, 'utf8');
+    await fs.writeFile(envPath, existingBundle.envContent, { encoding: 'utf8', mode: 0o600 });
+
+    const runnerCalls: string[] = [];
+    const runner: CommandRunner = async (bin, args) => {
+      runnerCalls.push(`${bin} ${args.join(' ')}`);
+      return okResult(bin, args);
+    };
+
+    const dryWarnRes = await runInstallCompose('mysql', {
+      version: '8.4',
+      port,
+      dir: instDir,
+      dryRun: true,
+      commandExistsFn: async () => true,
+      runner,
+    });
+    expect(dryWarnRes.findings.some((f) => f.severity === 'warn' && f.detail.includes('.env'))).toBe(true);
+
+    const abortRes = await runInstallCompose('mysql', {
+      version: '8.4',
+      port,
+      dir: instDir,
+      dryRun: false,
+      yes: true,
+      commandExistsFn: async () => true,
+      runner,
+    });
+    expect(abortRes.findings.some((f) => f.severity === 'crit')).toBe(true);
+    expect(abortRes.nextSteps.some((s) => s.command.includes('ant-eyes install manage mysql-3306 --action up'))).toBe(true);
+    expect(runnerCalls.some((c) => c.includes('up -d'))).toBe(false);
+
+    const envAfter = await fs.readFile(envPath, 'utf8');
+    expect(envAfter).toContain(`'${originalSecret}'`);
+  });
+
+  it('preserves --bind-host, --mem-limit, and --advertised-host in dry-run nextSteps command', async () => {
+    const tmpRoot = await makeTempDir();
+    const targetDir = path.join(tmpRoot, 'kafka-custom');
+    const port = await findFreeEphemeralPort('127.0.0.1');
+
+    const dryRes = await runInstallCompose('kafka', {
+      version: '3.9.0',
+      port,
+      dir: targetDir,
+      bindHost: '0.0.0.0',
+      memLimit: '2g',
+      advertisedHost: '10.0.0.8',
+      registryPrefix: 'registry.example.com/ns/',
+      dryRun: true,
+      commandExistsFn: async () => false,
+    });
+
+    const nextCmd = dryRes.nextSteps[0]?.command ?? '';
+    expect(nextCmd).toContain(`ant-eyes install kafka --version 3.9.0 --port ${port} --dir ${targetDir}`);
+    expect(nextCmd).toContain('--bind-host 0.0.0.0');
+    expect(nextCmd).toContain('--mem-limit 2g');
+    expect(nextCmd).toContain('--advertised-host 10.0.0.8');
+    expect(nextCmd).toContain('--registry-prefix registry.example.com/ns');
+  });
+
   it('lists deployed instances via runInstallLs and validates/runs runInstallManage cleanly', async () => {
     const tmpRoot = await makeTempDir();
     const instDir = path.join(tmpRoot, 'redis-6379');

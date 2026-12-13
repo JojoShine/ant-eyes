@@ -472,6 +472,44 @@ export async function runInstallCompose(
     );
   }
 
+  // Pre-flight 2: Guard against overwriting existing docker-compose.yml or .env credentials.
+  const [composeExists, envExists] = await Promise.all([
+    pathExists(composePath),
+    pathExists(envPath),
+  ]);
+  const existingFiles = [
+    ...(composeExists ? [composePath] : []),
+    ...(envExists ? [envPath] : []),
+  ];
+  const parentRoot = path.posix.dirname(targetDir);
+  const manageUpCmd =
+    parentRoot === DEFAULT_SERVICES_ROOT
+      ? `ant-eyes install manage ${bundle.instanceName} --action up`
+      : `ant-eyes install manage ${bundle.instanceName} --action up --dir ${parentRoot}`;
+
+  if (existingFiles.length > 0 && !dryRun) {
+    return {
+      title: `部署 ${meta.title} (${bundle.instanceName})`,
+      summary: `目标目录 ${targetDir} 已存在部署配置，已中止以防止覆盖 .env 凭据`,
+      data: {
+        service,
+        instanceName: bundle.instanceName,
+        dir: targetDir,
+        existingFiles,
+        aborted: true,
+      },
+      findings: [
+        {
+          severity: 'crit',
+          title: '目标目录已存在部署配置（已中止防止覆盖 .env）',
+          detail: `检测到已有文件 (${existingFiles.join(', ')})。为防止覆盖既有 .env 凭据导致 ./data 无法匹配，请改用 "${manageUpCmd}" 启动已有实例，或指定新的 --port / --dir。`,
+          nextCommand: manageUpCmd,
+        },
+      ],
+      nextSteps: [{ label: '启动已有实例', command: manageUpCmd }],
+    };
+  }
+
   // Pre-flight 2: Disk space check.
   const diskInfo = await checkDiskFreeBytes(targetDir, opts.statfsFn);
   const diskLow = diskInfo !== null && diskInfo.freeBytes < WARN_LOW_FREE_BYTES;
@@ -533,6 +571,14 @@ export async function runInstallCompose(
       nextCommand: 'ant-eyes net ports',
     });
   }
+  if (existingFiles.length > 0) {
+    preflightWarnings.push({
+      severity: 'warn',
+      title: '目标目录已存在部署文件',
+      detail: `检测到已有文件 (${existingFiles.join(', ')})；正式部署将会中止以防止覆盖 .env 凭据，请使用 "${manageUpCmd}" 启动已有实例或更换 --port / --dir。`,
+      nextCommand: manageUpCmd,
+    });
+  }
   if (diskLow && diskInfo) {
     const freeMB = Math.floor(diskInfo.freeBytes / (1024 * 1024));
     preflightWarnings.push({
@@ -584,6 +630,9 @@ export async function runInstallCompose(
       `--version ${bundle.version}`,
       `--port ${bundle.port}`,
       `--dir ${targetDir}`,
+      `--bind-host ${bundle.bindHost}`,
+      `--mem-limit ${bundle.memLimit}`,
+      ...(bundle.advertisedHost ? [`--advertised-host ${bundle.advertisedHost}`] : []),
       ...(bundle.normalizedRegistryPrefix
         ? [`--registry-prefix ${bundle.normalizedRegistryPrefix}`]
         : []),

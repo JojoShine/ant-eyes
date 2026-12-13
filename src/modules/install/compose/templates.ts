@@ -163,6 +163,7 @@ export interface ComposeBundleOutput {
   bindHost: string;
   memLimit: string;
   instanceName: string;
+  advertisedHost?: string;
 }
 
 const MEM_LIMIT_RE = /^[1-9]\d*[kmgKMG]$/;
@@ -248,6 +249,7 @@ interface ServiceRenderSpec {
   extraFiles?: Record<string, string>;
   connectionString: string;
   notes: string[];
+  advertisedHost?: string;
 }
 
 function buildServiceSpec(
@@ -469,6 +471,7 @@ function buildServiceSpec(
           'KRaft 单节点模式 (免 ZooKeeper)',
           `CLUSTER_ID 与 KAFKA_ADVERTISED_HOST (${advertisedHost}) 保存在 .env`,
         ],
+        advertisedHost,
       };
     }
 
@@ -750,5 +753,6 @@ export function renderComposeBundle(
     bindHost,
     memLimit,
     instanceName,
+    ...(spec.advertisedHost !== undefined ? { advertisedHost: spec.advertisedHost } : {}),
   };
 }

@@ -37,6 +37,7 @@ import { runSecAcl } from './modules/sec/acl.js';
 import { runSecCert, type CertIssueMethod } from './modules/sec/cert.js';
 import { runOpsTraffic } from './modules/ops/traffic.js';
 import { discoverNginxLogPaths, runOpsNginxLog } from './modules/ops/nginx-log.js';
+import { runOpsIo } from './modules/ops/io.js';
 
 /** Real-time host status snapshot displayed in the interactive top bar. */
 export interface HeaderSnapshot {
@@ -1168,6 +1169,85 @@ async function runInteractiveOpsNginxLog(
   }
 }
 
+async function runInteractiveOpsIo(
+  globalOpts: GlobalOptions,
+  confirmFn: ((msg: string) => Promise<boolean>) | undefined,
+): Promise<ModuleResult<unknown> | null> {
+  const mode = await select({
+    message: 'IO 阻塞排查与性能体检 (ops io) — 请选择模式:',
+    options: [
+      {
+        value: 'bottleneck',
+        label: '[只读] IO 阻塞点排查 (D状态进程 / 磁盘 await / 高 IO 进程 / >=50MB 幽灵删除文件)',
+        hint: '零业务干扰',
+      },
+      {
+        value: 'smart',
+        label: '[只读] 磁盘 SMART 健康检查 (smartctl -H -A)',
+        hint: '需指定 /dev/<disk>',
+      },
+      {
+        value: 'fio',
+        label: '[修改/压测] FIO 磁盘基准压测 (会产生真实磁盘负载，需二次确认)',
+        hint: '自动清理临时测试文件',
+      },
+      { value: 'back', label: '← 返回上级菜单' },
+    ],
+  });
+  if (isCancel(mode) || mode === 'back') {
+    return null;
+  }
+
+  if (mode === 'bottleneck') {
+    const s = spinner();
+    s.start('正在采样磁盘与进程 IO 状态...');
+    try {
+      const result = await runOpsIo({ ...globalOpts, mode: 'bottleneck' });
+      s.stop('IO 阻塞排查完成');
+      return result;
+    } catch (err) {
+      s.stop('IO 阻塞排查失败', 1);
+      throw err;
+    }
+  }
+
+  if (mode === 'smart') {
+    const devIn = await text({
+      message: '请输入要检测 SMART 状态的块设备路径:',
+      initialValue: '/dev/sda',
+      validate: (val) =>
+        /^\/dev\/[a-zA-Z0-9_-]+$/.test(safeTrim(val))
+          ? undefined
+          : '设备路径必须匹配 /dev/<name> (如 /dev/sda 或 /dev/nvme0n1)',
+    });
+    if (isCancel(devIn)) {
+      return null;
+    }
+    return runOpsIo({
+      ...globalOpts,
+      mode: 'smart',
+      device: safeTrim(devIn),
+      confirm: confirmFn,
+    });
+  }
+
+  const dirIn = await text({
+    message: '请输入 FIO 基准压测目标目录 (测试完成后会自动清理临时文件):',
+    initialValue: '/tmp',
+    validate: (val) => (validateSafePath(safeTrim(val)) ? undefined : '请输入安全的绝对路径'),
+  });
+  if (isCancel(dirIn)) {
+    return null;
+  }
+
+  return runOpsIo({
+    ...globalOpts,
+    mode: 'fio',
+    targetDir: safeTrim(dirIn),
+    confirm: confirmFn,
+  });
+}
+
 async function executeEntryInteractively(
   entry: RegistryCommand,
   globalOpts: GlobalOptions,
@@ -1199,6 +1279,8 @@ async function executeEntryInteractively(
       return runOpsTraffic(globalOpts);
     case 'ops.nginx-log':
       return runInteractiveOpsNginxLog(globalOpts);
+    case 'ops.io':
+      return runInteractiveOpsIo(globalOpts, confirmFn);
     default: {
       if (entry.mode === 'read') {
         const s = spinner();

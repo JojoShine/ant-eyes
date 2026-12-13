@@ -54,6 +54,21 @@ import {
   runOpsNginxLog,
   type NginxAnalysisResult,
 } from './modules/ops/nginx-log.js';
+import {
+  runOpsIo,
+  type OpsIoData,
+  type OpsIoMode,
+} from './modules/ops/io.js';
+import {
+  runOpsAudit,
+  type AuthAuditData,
+} from './modules/ops/audit.js';
+import {
+  THREAT_POOL_PORTS,
+  isSuspiciousThreatProcess,
+  runOpsThreat,
+  type ThreatSnapshot,
+} from './modules/ops/threat.js';
 
 /** Metadata for one of the 5 top-level navigation groups. */
 export interface TopGroupMeta {
@@ -721,6 +736,238 @@ function formatOpsNginxLogTable(result: ModuleResult<unknown>, opts: GlobalOptio
   return sections.join('\n\n');
 }
 
+function formatOpsIoTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
+  const data = result.data as Partial<OpsIoData> | undefined;
+  if (!data || typeof data !== 'object' || !data.mode) {
+    return '';
+  }
+
+  const sections: string[] = [];
+
+  if (data.mode === 'bottleneck') {
+    if (Array.isArray(data.dStateProcesses) && data.dStateProcesses.length > 0) {
+      sections.push(
+        renderTable(
+          ['D状态 PID', 'PPID', '进程名', 'WCHAN', '命令行'],
+          data.dStateProcesses.map((p) => [
+            String(p.pid),
+            String(p.ppid),
+            p.comm || '-',
+            p.wchan || '-',
+            p.cmdline || '-',
+          ]),
+          { noColor: opts.noColor },
+        ),
+      );
+    }
+
+    if (Array.isArray(data.diskRates) && data.diskRates.length > 0) {
+      sections.push(
+        renderTable(
+          ['磁盘设备', '读 MB/s', '写 MB/s', 'IOPS(读/写)', 'await(ms)', '利用率%'],
+          data.diskRates.map((d) => [
+            d.device,
+            String(d.readMBps),
+            String(d.writeMBps),
+            `${d.readIops}/${d.writeIops}`,
+            String(d.awaitMs),
+            `${d.utilPercent}%`,
+          ]),
+          { noColor: opts.noColor },
+        ),
+      );
+    }
+
+    if (Array.isArray(data.topIoProcesses) && data.topIoProcesses.length > 0) {
+      sections.push(
+        renderTable(
+          ['高IO PID', '进程名', '读(KB/s)', '写(KB/s)', '命令行'],
+          data.topIoProcesses.map((p) => [
+            String(p.pid),
+            p.comm || '-',
+            (p.readBytesPerSec / 1024).toFixed(1),
+            (p.writeBytesPerSec / 1024).toFixed(1),
+            p.cmdline || '-',
+          ]),
+          { noColor: opts.noColor },
+        ),
+      );
+    }
+
+    if (Array.isArray(data.deletedOpenFiles) && data.deletedOpenFiles.length > 0) {
+      sections.push(
+        renderTable(
+          ['幽灵 PID', 'FD', '进程名', '占用(MB)', '已删除文件路径'],
+          data.deletedOpenFiles.map((f) => [
+            String(f.pid),
+            f.fd,
+            f.comm || '-',
+            String(f.sizeMB),
+            f.path,
+          ]),
+          { noColor: opts.noColor },
+        ),
+      );
+    }
+    return sections.join('\n\n');
+  }
+
+  if (data.mode === 'smart') {
+    sections.push(
+      renderTable(
+        ['设备', 'SMART 健康状态', '温度'],
+        [
+          [
+            data.device ?? '-',
+            data.healthStatus ?? (data.dryRun ? 'DRY-RUN' : 'UNKNOWN'),
+            data.temperatureC !== null && data.temperatureC !== undefined
+              ? `${data.temperatureC}°C`
+              : '-',
+          ],
+        ],
+        { noColor: opts.noColor },
+      ),
+    );
+    if (Array.isArray(data.attributes) && data.attributes.length > 0) {
+      sections.push(
+        renderTable(
+          ['ID', 'SMART 属性', '原始值'],
+          data.attributes.slice(0, 15).map((a) => [a.id, a.name, a.rawValue]),
+          { noColor: opts.noColor },
+        ),
+      );
+    }
+    return sections.join('\n\n');
+  }
+
+  if (data.mode === 'fio') {
+    return renderTable(
+      ['压测目录', '状态', '读性能', '写性能'],
+      [
+        [
+          data.targetDir ?? '-',
+          data.dryRun ? 'DRY-RUN' : data.cancelled ? '已取消' : `exit=${data.exitCode ?? 0}`,
+          data.readSummary ?? '-',
+          data.writeSummary ?? '-',
+        ],
+      ],
+      { noColor: opts.noColor },
+    );
+  }
+
+  return '';
+}
+
+function formatOpsAuditTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
+  const data = result.data as Partial<AuthAuditData> | undefined;
+  if (!data || typeof data !== 'object') {
+    return '';
+  }
+
+  const sections: string[] = [];
+
+  if (Array.isArray(data.topBruteIps) && data.topBruteIps.length > 0) {
+    sections.push(
+      renderTable(
+        ['爆破来源 IP (Top 10)', '失败次数'],
+        data.topBruteIps.map((item) => [item.ip, String(item.count)]),
+        { noColor: opts.noColor },
+      ),
+    );
+  }
+
+  if (Array.isArray(data.topTargetedUsers) && data.topTargetedUsers.length > 0) {
+    sections.push(
+      renderTable(
+        ['高频被撞用户名', '尝试次数'],
+        data.topTargetedUsers.map((item) => [item.user, String(item.count)]),
+        { noColor: opts.noColor },
+      ),
+    );
+  }
+
+  if (Array.isArray(data.recentSuccess) && data.recentSuccess.length > 0) {
+    sections.push(
+      renderTable(
+        ['近期登录时间', '用户', '来源 IP', '认证方式'],
+        data.recentSuccess.slice(0, 15).map((s) => [s.time, s.user, s.ip, s.method]),
+        { noColor: opts.noColor },
+      ),
+    );
+  }
+
+  if (Array.isArray(data.sudoCommands) && data.sudoCommands.length > 0) {
+    sections.push(
+      renderTable(
+        ['Sudo 时间', '用户', '提权目标', '执行命令'],
+        data.sudoCommands.slice(0, 15).map((s) => [s.time, s.user, s.runAs, s.command]),
+        { noColor: opts.noColor },
+      ),
+    );
+  }
+
+  if (Array.isArray(data.sensitiveFileChanges) && data.sensitiveFileChanges.length > 0) {
+    sections.push(
+      renderTable(
+        ['高敏变动文件 (<=7天)', '修改时间', '距今天数'],
+        data.sensitiveFileChanges.map((f) => [f.path, f.mtimeIso, `${f.daysAgo}d`]),
+        { noColor: opts.noColor },
+      ),
+    );
+  }
+
+  return sections.join('\n\n');
+}
+
+function formatOpsThreatTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
+  const data = result.data as Partial<ThreatSnapshot> | undefined;
+  if (!data || typeof data !== 'object') {
+    return '';
+  }
+
+  const sections: string[] = [];
+
+  if (Array.isArray(data.processes)) {
+    const flaggedProcs = data.processes.filter(isSuspiciousThreatProcess);
+    if (flaggedProcs.length > 0) {
+      sections.push(
+        renderTable(
+          ['可疑 PID', 'PPID', 'CPU%', '进程名', 'EXE', '命令行'],
+          flaggedProcs.slice(0, 15).map((p) => [
+            String(p.pid),
+            String(p.ppid),
+            `${p.cpu}%`,
+            p.comm || '-',
+            p.exe || '-',
+            p.cmdline || '-',
+          ]),
+          { noColor: opts.noColor },
+        ),
+      );
+    }
+  }
+
+  if (Array.isArray(data.connections)) {
+    const poolConns = data.connections.filter((c) => THREAT_POOL_PORTS.has(c.remotePort));
+    if (poolConns.length > 0) {
+      sections.push(
+        renderTable(
+          ['外连 PID', '矿池对端 IP', '端口', '进程'],
+          poolConns.slice(0, 15).map((c) => [
+            c.pid !== null ? String(c.pid) : '-',
+            c.remoteIp,
+            String(c.remotePort),
+            c.process || '-',
+          ]),
+          { noColor: opts.noColor },
+        ),
+      );
+    }
+  }
+
+  return sections.join('\n\n');
+}
+
 /**
  * Unified command registry shared across CLI subcommands, interactive panels, and guide playbooks.
  * Modules are wired incrementally and stub-free.
@@ -1142,6 +1389,65 @@ export const COMMANDS: RegistryCommand[] = [
       });
     },
     formatTable: formatOpsNginxLogTable,
+  },
+  {
+    id: 'ops.io',
+    group: 'ops',
+    name: 'io',
+    title: 'IO 阻塞排查与性能体检',
+    description: 'D状态进程、磁盘 await/util、进程 IO Top 10、幽灵已删大文件及可选 SMART/FIO',
+    mode: 'write',
+    command: 'ant-eyes ops io',
+    options: [
+      {
+        flags: '--mode <mode>',
+        description: '排查模式 (bottleneck | smart | fio，默认 bottleneck)',
+        choices: ['bottleneck', 'smart', 'fio'],
+      },
+      { flags: '--device <dev>', description: '目标块设备路径 (配合 --mode smart，如 /dev/sda)' },
+      { flags: '--target-dir <dir>', description: '压测目标目录 (配合 --mode fio，默认 /tmp)' },
+    ],
+    run: (opts) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      return runOpsIo({
+        ...opts,
+        mode: strOpt(raw.mode) as OpsIoMode | undefined,
+        device: strOpt(raw.device),
+        targetDir: strOpt(raw.targetDir),
+      });
+    },
+    formatTable: formatOpsIoTable,
+  },
+  {
+    id: 'ops.audit',
+    group: 'ops',
+    name: 'audit',
+    title: '系统访问审计与登录溯源',
+    description: 'SSH 成功/失败登录、暴力破解 Top IP、sudo 提权与敏感账户文件近 7 天变更',
+    mode: 'read',
+    command: 'ant-eyes ops audit',
+    options: [
+      { flags: '--file <path>', description: '指定认证日志路径 (默认自动探测 secure / auth.log / journalctl)' },
+    ],
+    run: (opts) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      return runOpsAudit({
+        ...opts,
+        authLogPath: strOpt(raw.file),
+      });
+    },
+    formatTable: formatOpsAuditTable,
+  },
+  {
+    id: 'ops.threat',
+    group: 'ops',
+    name: 'threat',
+    title: '挖矿与后门排查 (严格只读)',
+    description: '严格只读排查异常进程、挖矿特征、矿池外连、可疑 crontab、ld.so.preload 与后门',
+    mode: 'read',
+    command: 'ant-eyes ops threat',
+    run: (opts) => runOpsThreat(opts),
+    formatTable: formatOpsThreatTable,
   },
 ];
 

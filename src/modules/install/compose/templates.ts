@@ -164,6 +164,7 @@ export interface ComposeBundleOutput {
   memLimit: string;
   instanceName: string;
   advertisedHost?: string;
+  resolvedPassword: string;
 }
 
 const MEM_LIMIT_RE = /^[1-9]\d*[kmgKMG]$/;
@@ -754,5 +755,6 @@ export function renderComposeBundle(
     memLimit,
     instanceName,
     ...(spec.advertisedHost !== undefined ? { advertisedHost: spec.advertisedHost } : {}),
+    resolvedPassword: password,
   };
 }

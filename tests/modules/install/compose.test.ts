@@ -8,6 +8,7 @@ import {
   DEFAULT_SERVICES_ROOT,
   generateStrongPassword,
   isPortAvailable,
+  parseDotEnv,
   quoteEnvValue,
   validateInstanceName,
 } from '../../../src/modules/install/common.js';
@@ -105,9 +106,17 @@ describe('install common helpers', () => {
     expect(() => generateStrongPassword(-5)).toThrow();
 
     expect(quoteEnvValue('Ab$#12!xyz')).toBe("'Ab$#12!xyz'");
-    expect(quoteEnvValue("a'b")).toBe("'a'\\''b'");
+    expect(quoteEnvValue("a'b")).toBe('"a\'b"');
+    expect(quoteEnvValue('p@ss\'w"o$r\\d')).toBe('"p@ss\'w\\"o\\$r\\\\d"');
+    expect(parseDotEnv(`SECRET=${quoteEnvValue('p@ss\'w"o$r\\d')}`).SECRET).toBe('p@ss\'w"o$r\\d');
     expect(() => quoteEnvValue('bad\nline')).toThrow();
     expect(() => quoteEnvValue('bad\0null')).toThrow();
+
+    const apostropheBundle = renderComposeBundle('redis', {
+      password: "p@ss'w$1\"x",
+    });
+    expect(apostropheBundle.envContent).not.toContain("'\\''");
+    expect(parseDotEnv(apostropheBundle.envContent).REDIS_PASSWORD).toBe("p@ss'w$1\"x");
 
     expect(validateInstanceName('redis-6379')).toBe(true);
     expect(validateInstanceName('my_pg.1')).toBe(true);
@@ -604,5 +613,43 @@ describe('compose deployment engine, ls, and manage', () => {
     });
     expect(verCode).toBe(0);
     expect(verOut.join('\n')).toContain('4.0.0');
+  });
+
+  it('redacts auto-generated passwords from docker compose up -d failure stdout/stderr', async () => {
+    const tmpRoot = await makeTempDir();
+    const targetDir = path.join(tmpRoot, 'redis-fail');
+    const port = await findFreeEphemeralPort('127.0.0.1');
+    let leakedSecretFromEnv = '';
+
+    const runner: CommandRunner = async (bin, args) => {
+      if (args.includes('version')) {
+        return okResult(bin, args, 'Docker Compose version v2.29.1');
+      }
+      if (args.includes('up')) {
+        const envRaw = await fs.readFile(path.join(targetDir, '.env'), 'utf8');
+        leakedSecretFromEnv = parseDotEnv(envRaw).REDIS_PASSWORD ?? '';
+        return {
+          code: 1,
+          stdout: `starting with password ${leakedSecretFromEnv}`,
+          stderr: `Error response: invalid auth ${leakedSecretFromEnv}`,
+          command: `${bin} ${args.join(' ')}`,
+          dryRun: false,
+        };
+      }
+      return okResult(bin, args);
+    };
+
+    const failRes = await runInstallCompose('redis', {
+      port,
+      dir: targetDir,
+      yes: true,
+      commandExistsFn: async (b) => b === 'docker',
+      runner,
+    });
+
+    expect(leakedSecretFromEnv.length).toBeGreaterThanOrEqual(20);
+    expect(failRes.data).toMatchObject({ exitCode: 1 });
+    expect((failRes.data as { stderr?: string }).stderr).toContain('<REDACTED>');
+    expect(JSON.stringify(failRes)).not.toContain(leakedSecretFromEnv);
   });
 });

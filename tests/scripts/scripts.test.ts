@@ -486,4 +486,138 @@ describe('scripts/bootstrap.sh and scripts/build-offline-bundle.sh', () => {
       'scripts/build-offline-bundle.sh',
     ]);
   });
+
+  it('does not abort under set -e when nvm.sh or nvm commands return non-zero warnings (e.g. .npmrc prefix), while still failing on real nvm install errors', async () => {
+    const sandbox = await makeTempDir('ant-eyes-nvm-warn-');
+    const nvmDir = path.join(sandbox, '.nvm');
+    const nvmBin = path.join(nvmDir, 'versions/node/v20.18.1/bin');
+    await fs.mkdir(nvmBin, { recursive: true });
+    await fs.writeFile(
+      path.join(nvmBin, 'node'),
+      '#!/usr/bin/env bash\nif [[ "${1:-}" == "-v" ]]; then echo "v20.18.1"; fi\n',
+      { mode: 0o755 },
+    );
+    await fs.writeFile(
+      path.join(nvmBin, 'npm'),
+      '#!/usr/bin/env bash\nexit 0\n',
+      { mode: 0o755 },
+    );
+    await fs.writeFile(
+      path.join(nvmBin, 'ant-eyes'),
+      '#!/usr/bin/env bash\necho "4.0.0"\n',
+      { mode: 0o755 },
+    );
+
+    // Mock nvm.sh that returns non-zero (11) when sourced (like ~/.npmrc prefix warning)
+    // and returns non-zero on `nvm alias`, while `nvm install` activates Node v20.
+    await fs.writeFile(
+      path.join(nvmDir, 'nvm.sh'),
+      [
+        'nvm() {',
+        '  case "${1:-}" in',
+        '    install|use)',
+        `      export PATH="${nvmBin}:$PATH"`,
+        '      return 0',
+        '      ;;',
+        '    alias)',
+        '      echo "nvm warning: npmrc prefix" >&2',
+        '      return 11',
+        '      ;;',
+        '  esac',
+        '}',
+        'echo "nvm is not compatible with the npm config prefix option" >&2',
+        'return 11',
+        '',
+      ].join('\n'),
+      { mode: 0o644 },
+    );
+
+    const sysBin = await createMockBinDir({
+      uname: 'if [[ "${1:-}" == "-m" ]]; then echo "x86_64"; else echo "Linux"; fi',
+      ldd: 'echo "ldd (Ubuntu GLIBC 2.35) 2.35"',
+    });
+
+    const onlineWarnOk = await runCommand('bash', [BOOTSTRAP_PATH, '--online', '--node-version', '20'], {
+      cwd: REPO_ROOT,
+      env: {
+        PATH: `${sysBin}:/usr/bin:/bin`,
+        HOME: sandbox,
+        NVM_DIR: nvmDir,
+        ANT_EYES_BOOTSTRAP_SKIP_SYSTEM_NODE_FALLBACK: '1',
+      },
+    });
+    expect(onlineWarnOk.code).toBe(0);
+    expect(onlineWarnOk.stdout).toContain('Installed Node.js v20.18.1 via nvm');
+
+    // Offline bundle with nvm.sh returning non-zero warning on source, `nvm use`, and `nvm alias`
+    const offlineSandbox = await makeTempDir('ant-eyes-nvm-offline-warn-');
+    const offNvmDir = path.join(offlineSandbox, '.nvm');
+    await fs.mkdir(offNvmDir, { recursive: true });
+    await fs.writeFile(
+      path.join(offNvmDir, 'nvm.sh'),
+      [
+        'nvm() { return 11; }',
+        'return 11',
+        '',
+      ].join('\n'),
+      { mode: 0o644 },
+    );
+
+    const bundleDir = path.join(offlineSandbox, 'bundle');
+    const nodeStage = path.join(offlineSandbox, 'node-stage/node-v20.18.1-linux-x64/bin');
+    await fs.mkdir(path.join(bundleDir, 'runtime'), { recursive: true });
+    await fs.mkdir(nodeStage, { recursive: true });
+    await fs.writeFile(
+      path.join(nodeStage, 'node'),
+      '#!/usr/bin/env bash\nif [[ "${1:-}" == "-v" ]]; then echo "v20.18.1"; fi\n',
+      { mode: 0o755 },
+    );
+    await fs.writeFile(path.join(nodeStage, 'npm'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    await fs.writeFile(path.join(nodeStage, 'ant-eyes'), '#!/usr/bin/env bash\necho "4.0.0"\n', { mode: 0o755 });
+    const tarRes = await runCommand(
+      'tar',
+      ['-czf', path.join(bundleDir, 'runtime/node-v20.18.1-linux-x64.tar.gz'), '-C', path.join(offlineSandbox, 'node-stage'), 'node-v20.18.1-linux-x64'],
+      { cwd: REPO_ROOT },
+    );
+    expect(tarRes.code).toBe(0);
+    await fs.writeFile(path.join(bundleDir, 'runtime/ant-eyes-4.0.0.tgz'), 'dummy');
+
+    const offlineWarnOk = await runCommand('bash', [BOOTSTRAP_PATH, '--offline', bundleDir], {
+      cwd: REPO_ROOT,
+      env: {
+        PATH: `${sysBin}:/usr/bin:/bin`,
+        HOME: offlineSandbox,
+        NVM_DIR: offNvmDir,
+        ANT_EYES_BOOTSTRAP_SKIP_SYSTEM_NODE_FALLBACK: '1',
+      },
+    });
+    expect(offlineWarnOk.code).toBe(0);
+    expect(offlineWarnOk.stdout).toContain('Installed offline Node.js v20.18.1');
+
+    // Real nvm install failure (no Node >= 18 installed) still fails loudly with clear error message
+    const failSandbox = await makeTempDir('ant-eyes-nvm-fail-');
+    const failNvmDir = path.join(failSandbox, '.nvm');
+    await fs.mkdir(failNvmDir, { recursive: true });
+    await fs.writeFile(
+      path.join(failNvmDir, 'nvm.sh'),
+      [
+        'nvm() {',
+        '  return 1',
+        '}',
+        '',
+      ].join('\n'),
+      { mode: 0o644 },
+    );
+    const failRes = await runCommand('bash', [BOOTSTRAP_PATH, '--online', '--node-version', '20'], {
+      cwd: REPO_ROOT,
+      env: {
+        PATH: `${sysBin}:/usr/bin:/bin`,
+        HOME: failSandbox,
+        NVM_DIR: failNvmDir,
+        ANT_EYES_BOOTSTRAP_SKIP_SYSTEM_NODE_FALLBACK: '1',
+      },
+    });
+    expect(failRes.code).not.toBe(0);
+    expect(`${failRes.stdout}\n${failRes.stderr}`).toContain('Failed to install Node.js >= 18 via nvm');
+  });
 });

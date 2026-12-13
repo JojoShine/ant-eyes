@@ -126,6 +126,18 @@ describe('sys status', () => {
     expect(inodes[0].inodePercent).toBe(93);
     expect(inodes[1].inodePercent).toBe(0);
     expect(Number.isNaN(inodes[1].inodePercent)).toBe(false);
+
+    // BusyBox `df -P -k` emits `1K-blocks` header
+    const busyboxDfRaw = [
+      'Filesystem           1K-blocks      Used Available Use% Mounted on',
+      '/dev/vda1             41152812  10485760  28562000  27% /',
+    ].join('\n');
+    const busyboxDisks = parseDfOutput(busyboxDfRaw);
+    expect(busyboxDisks).toHaveLength(1);
+    expect(busyboxDisks[0].totalBytes).toBe(41152812 * 1024);
+    expect(busyboxDisks[0].usedBytes).toBe(10485760 * 1024);
+    expect(busyboxDisks[0].availableBytes).toBe(28562000 * 1024);
+    expect(busyboxDisks[0].usedPercent).toBe(27);
   });
 
   it('flags disk >= 80% WARN and inode >= 90% CRIT with nextSteps', () => {
@@ -251,6 +263,36 @@ describe('sys status', () => {
     expect(res.data.topProcesses[0].command).toBe('nginx');
     expect(res.data.failedServices).toEqual([]);
     expect(res.findings[0].severity).toBe('ok');
+
+    // BusyBox fallback when `df -P -B1` fails and `df -P -k` returns `1K-blocks`
+    const busyboxRes = await runSysStatus({
+      readFile,
+      sampleIntervalMs: 1,
+      cpuCoresOverride: 4,
+      platform: samplePlatform,
+      runner: async (bin, args) => {
+        if (bin === 'df' && args.includes('-B1')) {
+          return makeExecResult({ code: 1, stderr: 'df: unrecognized option: B1' });
+        }
+        if (bin === 'df' && args.includes('-k')) {
+          return makeExecResult({
+            stdout: [
+              'Filesystem           1K-blocks      Used Available Use% Mounted on',
+              '/dev/vda1             20971520   5242880  15728640  25% /',
+            ].join('\n'),
+          });
+        }
+        if (bin === 'df' && args.includes('-i')) {
+          return makeExecResult({
+            stdout: 'Filesystem Inodes IUsed IFree IUse% Mounted on\n/dev/vda1 100000 10000 90000 10% /\n',
+          });
+        }
+        return makeExecResult({ code: 1 });
+      },
+    });
+    expect(busyboxRes.data.disks[0].totalBytes).toBe(20971520 * 1024);
+    expect(busyboxRes.data.disks[0].usedBytes).toBe(5242880 * 1024);
+    expect(busyboxRes.data.disks[0].availableBytes).toBe(15728640 * 1024);
   });
 });
 

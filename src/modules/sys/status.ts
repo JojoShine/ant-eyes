@@ -279,7 +279,7 @@ export function parseDfOutput(raw: string, blockSizeOverride?: number): DfCapaci
     const trimmed = line.trim();
     if (/^Filesystem\s+/i.test(trimmed)) {
       if (blockSizeOverride === undefined) {
-        if (/1024-blocks/i.test(trimmed)) {
+        if (/1024-blocks|1k-blocks/i.test(trimmed)) {
           blockSize = 1024;
         } else if (/512-blocks/i.test(trimmed)) {
           blockSize = 512;
@@ -738,11 +738,13 @@ export async function runSysStatus(
   ];
 
   // Disk capacity & inodes
+  let dfBlockSizeOverride: number | undefined;
   let dfRes = await runner('df', ['-P', '-B1'], { timeoutMs: 4000, env: cEnv });
   if (dfRes.code !== 0) {
     dfRes = await runner('df', ['-P', '-k'], { timeoutMs: 4000, env: cEnv });
+    dfBlockSizeOverride = 1024;
   }
-  const capacity = dfRes.code === 0 ? parseDfOutput(dfRes.stdout) : [];
+  const capacity = dfRes.code === 0 ? parseDfOutput(dfRes.stdout, dfBlockSizeOverride) : [];
 
   const dfInodeRes = await runner('df', ['-P', '-i'], { timeoutMs: 4000, env: cEnv });
   const inodes = dfInodeRes.code === 0 ? parseDfInodeOutput(dfInodeRes.stdout) : [];

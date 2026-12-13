@@ -1,5 +1,10 @@
 import { commandExists, runCommand } from '../../core/exec.js';
-import { assertSshNotLockedOut, validatePortSpec } from '../../core/guard.js';
+import {
+  assertSshNotLockedOut,
+  extractSshClientIp,
+  validateIpOrCidr,
+  validatePortSpec,
+} from '../../core/guard.js';
 import type { FirewallEngine } from '../../core/platform.js';
 import type { Finding, ModuleResult, NextStep } from '../../core/types.js';
 import {
@@ -191,6 +196,118 @@ function parseUfwStatusVerbose(raw: string): {
   }
 
   return { active, policy, ports, rawRules };
+}
+
+function parseFirewalldRichRuleAllowedCidrs(rules: string[], sshPort: number): string[] {
+  const cidrs: string[] = [];
+  for (const rawLine of rules) {
+    const rule = rawLine.trim();
+    if (!rule || !/\brule\b/.test(rule)) {
+      continue;
+    }
+    if (!/(?:^|\s)accept(?:\s|$)/.test(rule)) {
+      continue;
+    }
+    if (/\b(?:reject|drop|forward-port)\b/.test(rule) || /\bsource\s+not\b/.test(rule) || /\binvert\s*=/.test(rule)) {
+      continue;
+    }
+
+    const srcMatch = /\bsource\s+address=["']([^"']+)["']/.exec(rule);
+    if (!srcMatch) {
+      continue;
+    }
+    const srcCidr = srcMatch[1].trim();
+    if (!validateIpOrCidr(srcCidr)) {
+      continue;
+    }
+
+    const hasPortElement = /\bport\s+/.test(rule);
+    if (hasPortElement) {
+      const portAttr = /\bport=["']([^"']+)["']/.exec(rule)?.[1];
+      const protoAttr = /\bprotocol=["']([^"']+)["']/.exec(rule)?.[1]?.toLowerCase();
+      if (!portAttr || !portSpecCoversPort(portAttr, sshPort)) {
+        continue;
+      }
+      if (protoAttr !== undefined && protoAttr !== 'tcp') {
+        continue;
+      }
+    } else {
+      const svcMatch = /\bservice\s+name=["']([^"']+)["']/.exec(rule);
+      if (svcMatch && !(svcMatch[1] === 'ssh' && sshPort === 22)) {
+        continue;
+      }
+    }
+
+    if (!cidrs.includes(srcCidr)) {
+      cidrs.push(srcCidr);
+    }
+  }
+  return cidrs;
+}
+
+function parseUfwAllowedCidrs(raw: string, sshPort: number): string[] {
+  const cidrs: string[] = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, '').trim();
+    if (!line || /^Status:/i.test(line) || /^Default:/i.test(line) || /^To\s+/i.test(line) || /^-[-\s]+$/.test(line)) {
+      if (/^Status:\s*inactive/i.test(line)) {
+        return [];
+      }
+      continue;
+    }
+
+    const cleaned = line.replace(/^\[\s*\d+\]\s*/, '');
+    const match = /^(\S+(?:\s+\(v6\))?)\s+(ALLOW(?:\s+IN)?)\s+(\S+)(?:\s+\(v6\))?$/i.exec(cleaned);
+    if (!match) {
+      continue;
+    }
+
+    const toToken = match[1].replace(/\s*\(v6\)\s*/gi, '').trim();
+    const fromToken = match[3].replace(/\s*\(v6\)\s*/gi, '').trim();
+
+    if (!validateIpOrCidr(fromToken)) {
+      continue;
+    }
+
+    if (toToken.toLowerCase() !== 'anywhere') {
+      const slashIdx = toToken.indexOf('/');
+      const rawPortPart = slashIdx === -1 ? toToken : toToken.slice(0, slashIdx);
+      const protoPart = slashIdx === -1 ? undefined : toToken.slice(slashIdx + 1).toLowerCase();
+      if (protoPart !== undefined && protoPart !== 'tcp') {
+        continue;
+      }
+      const normalizedPortSpec = rawPortPart.replace(':', '-');
+      if (!portSpecCoversPort(normalizedPortSpec, sshPort)) {
+        continue;
+      }
+    }
+
+    if (!cidrs.includes(fromToken)) {
+      cidrs.push(fromToken);
+    }
+  }
+  return cidrs;
+}
+
+async function queryActiveSshAllowedCidrs(
+  engine: 'firewalld' | 'ufw',
+  sshPort: number,
+  runner: NonNullable<SecFwOptions['runner']>,
+): Promise<string[]> {
+  if (engine === 'firewalld') {
+    const richRes = await runner('firewall-cmd', ['--list-rich-rules'], { timeoutMs: 4000, env: C_ENV });
+    if (richRes.code !== 0 || !richRes.stdout.trim()) {
+      return [];
+    }
+    const rules = richRes.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    return parseFirewalldRichRuleAllowedCidrs(rules, sshPort);
+  }
+
+  const ufwRes = await runner('ufw', ['status'], { timeoutMs: 4000, env: C_ENV });
+  if (ufwRes.code !== 0 || !ufwRes.stdout.trim()) {
+    return [];
+  }
+  return parseUfwAllowedCidrs(ufwRes.stdout, sshPort);
 }
 
 async function detectMacStatus(
@@ -441,7 +558,10 @@ export async function runSecFw(opts: SecFwOptions = {}): Promise<ModuleResult<un
         : (await readFileSafe('/etc/ssh/sshd_config', opts.readFileFn)) ?? '';
     const sshPort = opts.sshPort ?? detectCurrentSshPort(sshdRaw, opts.sshConnEnv);
     if (portSpecCoversPort(port, sshPort)) {
-      assertSshNotLockedOut(sshPort, sshPort, [], opts.sshConnEnv);
+      const activeAllowedCidrs = extractSshClientIp(opts.sshConnEnv)
+        ? await queryActiveSshAllowedCidrs(engine, sshPort, runner)
+        : [];
+      assertSshNotLockedOut(sshPort, sshPort, activeAllowedCidrs, opts.sshConnEnv);
     }
   }
 

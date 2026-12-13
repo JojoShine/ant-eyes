@@ -19,6 +19,7 @@ import {
   isPortAvailable,
   maskEnvContent,
   parseDotEnv,
+  quoteEnvValue,
   validateInstanceName,
   type StatfsProvider,
 } from '../common.js';
@@ -400,11 +401,18 @@ function sanitizeLogsText(raw: string): string {
     .trim();
 }
 
-function redactSecret(text: string, secret?: string): string {
-  if (!secret) {
+function redactSecret(text: string, secret?: string | Array<string | undefined>): string {
+  const candidates = Array.isArray(secret) ? secret : [secret];
+  const unique = Array.from(new Set(candidates.filter((s): s is string => Boolean(s))))
+    .sort((a, b) => b.length - a.length);
+  if (unique.length === 0) {
     return text;
   }
-  return text.split(secret).join('<REDACTED>');
+  let out = text;
+  for (const s of unique) {
+    out = out.split(s).join('<REDACTED>');
+  }
+  return out;
 }
 
 /**
@@ -727,8 +735,11 @@ export async function runInstallCompose(
   });
 
   if (upRes.code !== 0) {
-    const safeStderr = redactSecret(upRes.stderr, opts.password);
-    const safeStdout = redactSecret(upRes.stdout, opts.password);
+    const resolvedSecret = bundle.resolvedPassword;
+    const quotedInner = quoteEnvValue(resolvedSecret).slice(1, -1);
+    const secretVariants = [resolvedSecret, quotedInner];
+    const safeStderr = redactSecret(upRes.stderr, secretVariants);
+    const safeStdout = redactSecret(upRes.stdout, secretVariants);
     const errMsg = safeStderr.trim() || safeStdout.trim() || `exit=${upRes.code}`;
     return {
       title: `部署 ${meta.title} (${bundle.instanceName})`,

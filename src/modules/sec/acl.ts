@@ -57,6 +57,7 @@ export interface TcpWrapperEntry {
 export interface IpsetInfo {
   name: string;
   type: string;
+  options?: string;
   entries: string[];
 }
 
@@ -79,6 +80,7 @@ export interface SecAclOptions extends SecCommonOptions {
 
 const IPSET_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 const IPSET_TYPES = new Set(['hash:net', 'hash:ip', 'hash:mac']);
+const MAC_RE = /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/;
 const WRAPPER_SERVICE_RE = /^[A-Za-z0-9_.*,@ -]{1,128}$/;
 const WRAPPER_HOST_TOKEN_RE = /^(?:ALL|LOCAL|KNOWN|UNKNOWN|PARANOID|[A-Za-z0-9_.*:/-]+)$/;
 const CONTROL_RE = /[\x00-\x1f\x7f]/;
@@ -326,42 +328,76 @@ async function handlePosixAcl(opts: SecAclOptions): Promise<ModuleResult<unknown
     throw new Error(`Invalid or missing --path for POSIX ACL: "${targetPath}"`);
   }
 
-  const neededBin = action === 'list' ? 'getfacl' : 'setfacl';
-  const { platform } = await resolveFirewallEngine({
-    platform: opts.platform,
-    runner,
-    commandExistsFn: existsFn,
-  });
+  const dryRun = Boolean(opts.dryRun);
+  const recursive = Boolean(opts.recursive);
+  const setfaclArgs =
+    action === 'grant' || action === 'revoke'
+      ? buildSetfaclArgs(targetPath, opts.entry ?? '', action, recursive)
+      : undefined;
 
-  const depRes = await ensureCommand(neededBin, {
-    platform,
-    global: opts,
-    confirm: opts.confirm,
-    runner,
-    commandExistsFn: existsFn,
-  });
+  if (!dryRun) {
+    const neededBin = action === 'list' ? 'getfacl' : 'setfacl';
+    const { platform } = await resolveFirewallEngine({
+      platform: opts.platform,
+      runner,
+      commandExistsFn: existsFn,
+    });
 
-  if (depRes.status === 'declined' || depRes.status === 'offline-needed') {
-    return {
-      title: `文件 POSIX ACL (sec acl — ${action})`,
-      summary: `缺少 ${neededBin} 命令 (软件包: ${depRes.packageName})`,
-      data: { kind: 'posix', action, targetPath, missingCommand: neededBin, dependency: depRes },
-      findings: [
-        {
-          severity: 'warn',
-          title: `未安装 POSIX ACL 工具 (${neededBin})`,
-          detail:
-            depRes.hint ??
-            `缺少 ${neededBin}，请先安装 ${depRes.packageName} 软件包 (例如: ${platform.pkgManager === 'apt' ? 'apt-get install -y acl' : 'dnf install -y acl'})`,
-        },
-      ],
-      nextSteps: depRes.status === 'offline-needed'
-        ? [{ label: '挂载离线仓库源', command: 'ant-eyes sys repo --load-offline /opt/ant-eyes/offline-repo' }]
-        : [],
-    };
+    const depRes = await ensureCommand(neededBin, {
+      platform,
+      global: opts,
+      confirm: opts.confirm,
+      runner,
+      commandExistsFn: existsFn,
+    });
+
+    if (depRes.status === 'declined' || depRes.status === 'offline-needed') {
+      return {
+        title: `文件 POSIX ACL (sec acl — ${action})`,
+        summary: `缺少 ${neededBin} 命令 (软件包: ${depRes.packageName})`,
+        data: { kind: 'posix', action, targetPath, missingCommand: neededBin, dependency: depRes },
+        findings: [
+          {
+            severity: 'warn',
+            title: `未安装 POSIX ACL 工具 (${neededBin})`,
+            detail:
+              depRes.hint ??
+              `缺少 ${neededBin}，请先安装 ${depRes.packageName} 软件包 (例如: ${platform.pkgManager === 'apt' ? 'apt-get install -y acl' : 'dnf install -y acl'})`,
+          },
+        ],
+        nextSteps: depRes.status === 'offline-needed'
+          ? [{ label: '挂载离线仓库源', command: 'ant-eyes sys repo --load-offline /opt/ant-eyes/offline-repo' }]
+          : [],
+      };
+    }
   }
 
   if (action === 'list') {
+    if (dryRun) {
+      const plannedStrings = [`getfacl -p ${targetPath}`];
+      const execRes = await executePlannedCommands([{ bin: 'getfacl', args: ['-p', targetPath] }], runner, true);
+      return {
+        title: `文件 POSIX ACL (sec acl — ${targetPath})`,
+        summary: `[DRY-RUN] 预览执行: ${plannedStrings[0]}`,
+        data: {
+          kind: 'posix',
+          action: 'list',
+          targetPath,
+          dryRun: true,
+          plannedCommands: plannedStrings,
+          executedCommands: execRes.executedCommands,
+        },
+        findings: [
+          {
+            severity: 'ok',
+            title: 'POSIX ACL 查询演练就绪',
+            detail: `执行命令: ${plannedStrings[0]}`,
+          },
+        ],
+        nextSteps: [],
+      };
+    }
+
     const res = await runner('getfacl', ['-p', targetPath], { timeoutMs: 5000, env: C_ENV });
     if (res.code !== 0) {
       return buildWriteFailureResult(`查看 POSIX ACL: ${targetPath}`, res, [res.command], {
@@ -387,10 +423,8 @@ async function handlePosixAcl(opts: SecAclOptions): Promise<ModuleResult<unknown
     };
   }
 
-  const recursive = Boolean(opts.recursive);
-  const args = buildSetfaclArgs(targetPath, opts.entry ?? '', action, recursive);
+  const args = setfaclArgs!;
   const plannedStrings = [`setfacl ${args.join(' ')}`];
-  const dryRun = Boolean(opts.dryRun);
   const title = `${action === 'grant' ? '授予' : '撤销'} POSIX ACL (${targetPath})`;
 
   const recursiveWarning = recursive
@@ -618,6 +652,7 @@ async function handleTcpWrappers(opts: SecAclOptions): Promise<ModuleResult<unkn
 
 function parseIpsetInfo(name: string, raw: string): IpsetInfo {
   let type = 'hash:net';
+  let options = '';
   const entries: string[] = [];
   let inEntries = false;
 
@@ -627,7 +662,13 @@ function parseIpsetInfo(name: string, raw: string): IpsetInfo {
       continue;
     }
     if (trimmed.startsWith('type:')) {
+      inEntries = false;
       type = trimmed.slice('type:'.length).trim() || type;
+      continue;
+    }
+    if (trimmed.startsWith('options:')) {
+      inEntries = false;
+      options = trimmed.slice('options:'.length).trim();
       continue;
     }
     if (trimmed.startsWith('entries:')) {
@@ -647,7 +688,18 @@ function parseIpsetInfo(name: string, raw: string): IpsetInfo {
     }
   }
 
-  return { name, type, entries };
+  return { name, type, ...(options ? { options } : {}), entries };
+}
+
+async function queryIpsetInfo(
+  name: string,
+  runner: NonNullable<SecAclOptions['runner']>,
+): Promise<IpsetInfo | undefined> {
+  const infoRes = await runner('firewall-cmd', [`--info-ipset=${name}`], { timeoutMs: 4000, env: C_ENV });
+  if (infoRes.code !== 0 || !infoRes.stdout.trim()) {
+    return undefined;
+  }
+  return parseIpsetInfo(name, infoRes.stdout);
 }
 
 async function handleIpset(opts: SecAclOptions): Promise<ModuleResult<unknown>> {
@@ -716,7 +768,16 @@ async function handleIpset(opts: SecAclOptions): Promise<ModuleResult<unknown>> 
     ];
   } else if (action === 'add' || action === 'remove') {
     const entry = opts.entry?.trim() ?? '';
-    if (!validateIpOrCidr(entry)) {
+    if (opts.ipsetType !== undefined && !IPSET_TYPES.has(opts.ipsetType)) {
+      throw new Error(`Invalid ipset --type (expected hash:net | hash:ip | hash:mac): ${opts.ipsetType}`);
+    }
+    const info = opts.ipsetType ? undefined : await queryIpsetInfo(name, runner);
+    const resolvedType = opts.ipsetType ?? info?.type ?? 'hash:net';
+    if (resolvedType === 'hash:mac') {
+      if (!MAC_RE.test(entry)) {
+        throw new Error(`Invalid or missing MAC --entry for hash:mac ipset ${action}: "${entry}"`);
+      }
+    } else if (!validateIpOrCidr(entry)) {
       throw new Error(`Invalid or missing IP/CIDR --entry for ipset ${action}: "${entry}"`);
     }
     const flag = action === 'add' ? `--add-entry=${entry}` : `--remove-entry=${entry}`;
@@ -729,7 +790,24 @@ async function handleIpset(opts: SecAclOptions): Promise<ModuleResult<unknown>> 
     if (policy !== 'accept' && policy !== 'reject' && policy !== 'drop') {
       throw new Error(`Invalid ipset bind --policy (expected accept | reject | drop): ${String(policy)}`);
     }
-    const rule = `rule family="ipv4" source ipset="${name}" ${policy}`;
+    if (opts.ipsetType !== undefined && !IPSET_TYPES.has(opts.ipsetType)) {
+      throw new Error(`Invalid ipset --type (expected hash:net | hash:ip | hash:mac): ${opts.ipsetType}`);
+    }
+    const info = await queryIpsetInfo(name, runner);
+    const resolvedType = opts.ipsetType ?? info?.type ?? 'hash:net';
+
+    // `hash:mac` sets operate at L2 across IPv4/IPv6, so omit `family` in firewalld rich rules.
+    let rule: string;
+    if (resolvedType === 'hash:mac') {
+      rule = `rule source ipset="${name}" ${policy}`;
+    } else {
+      const isIpv6 =
+        Boolean(info?.options && /\bfamily=inet6\b/i.test(info.options)) ||
+        Boolean(info?.entries.some((e) => e.includes(':') && validateIpOrCidr(e))) ||
+        Boolean(opts.entry && opts.entry.includes(':') && validateIpOrCidr(opts.entry));
+      const family = isIpv6 ? 'ipv6' : 'ipv4';
+      rule = `rule family="${family}" source ipset="${name}" ${policy}`;
+    }
     commands = [
       { bin: 'firewall-cmd', args: ['--permanent', `--add-rich-rule=${rule}`] },
       { bin: 'firewall-cmd', args: ['--reload'] },

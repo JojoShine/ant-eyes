@@ -1027,6 +1027,7 @@ function formatInstallComposeTable(result: ModuleResult<unknown>, opts: GlobalOp
         passwordLocation?: string;
         dryRun?: boolean;
         healthStatus?: string;
+        exitCode?: number;
       }
     | undefined;
   if (!data || typeof data.service !== 'string' || typeof data.imageRef !== 'string') {
@@ -1036,6 +1037,11 @@ function formatInstallComposeTable(result: ModuleResult<unknown>, opts: GlobalOp
     data.secondaryPort !== undefined
       ? `${data.bindHost ?? '127.0.0.1'}:${data.port}, ${data.bindHost ?? '127.0.0.1'}:${data.secondaryPort}`
       : `${data.bindHost ?? '127.0.0.1'}:${data.port ?? '-'}`;
+  const modeStatus = data.dryRun
+    ? 'DRY-RUN 演练'
+    : data.exitCode !== undefined && data.exitCode !== 0
+      ? `failed (exit ${data.exitCode})`
+      : data.healthStatus ?? 'deployed';
   return renderTable(
     ['配置项', '值'],
     [
@@ -1046,7 +1052,7 @@ function formatInstallComposeTable(result: ModuleResult<unknown>, opts: GlobalOp
       ['内存上限', data.memLimit ?? '-'],
       ['安装目录', data.dir ?? '-'],
       ['凭据位置 (.env 0600)', data.passwordLocation ?? '-'],
-      ['模式/状态', data.dryRun ? 'DRY-RUN 演练' : data.healthStatus ?? 'deployed'],
+      ['模式/状态', modeStatus],
     ],
     { noColor: opts.noColor },
   );
@@ -1762,8 +1768,75 @@ export function findCommandById(id: string): RegistryCommand | undefined {
   return COMMANDS.find((entry) => entry.id === id);
 }
 
+function tokenizeCommandString(input: string): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  let inToken = false;
+  let quote: '"' | "'" | null = null;
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+      } else if (ch === '\\' && i + 1 < input.length) {
+        const next = input[i + 1];
+        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+          current += next;
+          i++;
+        } else {
+          current += ch;
+        }
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(current);
+        current = '';
+        inToken = false;
+      }
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+
+    if (ch === '\\' && i + 1 < input.length && /\s|['"\\]/.test(input[i + 1])) {
+      current += input[i + 1];
+      inToken = true;
+      i++;
+      continue;
+    }
+
+    current += ch;
+    inToken = true;
+  }
+
+  if (inToken) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
 function normalizeCommandTokens(cmd: string): string[] {
-  const parts = cmd.trim().split(/\s+/).filter(Boolean);
+  const parts = tokenizeCommandString(cmd.trim());
   if (parts[0] === 'ant-eyes') {
     return parts.slice(1);
   }

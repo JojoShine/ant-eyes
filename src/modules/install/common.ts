@@ -74,7 +74,9 @@ export function generateKafkaClusterId(): string {
 }
 
 /**
- * Safely single-quote a `.env` value so `$` is not interpolated by Docker Compose or shell.
+ * Safely quote a `.env` value for Docker Compose / `godotenv` and POSIX shells.
+ * Uses single quotes when no apostrophe is present (avoiding `$` interpolation),
+ * and double quotes with `\`, `"`, and `$` escaped when `'` is present.
  * Rejects newlines and null bytes.
  */
 export function quoteEnvValue(val: string): string {
@@ -84,8 +86,14 @@ export function quoteEnvValue(val: string): string {
   if (/[\r\n\0]/.test(val)) {
     throw new Error('Environment value must not contain newlines or null bytes');
   }
-  const escaped = val.replace(/'/g, "'\\''");
-  return `'${escaped}'`;
+  if (!val.includes("'")) {
+    return `'${val}'`;
+  }
+  const escaped = val
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\$/g, '\\$');
+  return `"${escaped}"`;
 }
 
 /**
@@ -124,7 +132,7 @@ export function parseDotEnv(raw: string): Record<string, string> {
     if (val.length >= 2 && val.startsWith("'") && val.endsWith("'")) {
       val = val.slice(1, -1).replace(/'\\''/g, "'");
     } else if (val.length >= 2 && val.startsWith('"') && val.endsWith('"')) {
-      val = val.slice(1, -1);
+      val = val.slice(1, -1).replace(/\\([\\"$])/g, '$1');
     }
     result[key] = val;
   }

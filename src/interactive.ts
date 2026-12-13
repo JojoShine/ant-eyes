@@ -281,7 +281,7 @@ function toCamelCase(flagName: string): string {
   return flagName.replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
 }
 
-function parseEntryArgsToOpts(
+export function parseEntryArgsToOpts(
   entry: RegistryCommand,
   args: string[],
 ): { opts: Record<string, unknown>; positional: string[] } {
@@ -353,6 +353,17 @@ function parseEntryArgsToOpts(
         opts[spec.key] = true;
       }
       continue;
+    }
+
+    if (token.startsWith('--') && token.includes('=')) {
+      const eqIdx = token.indexOf('=');
+      const flag = token.slice(0, eqIdx);
+      const inlineVal = token.slice(eqIdx + 1);
+      const eqSpec = optionLookup.get(flag);
+      if (eqSpec && (eqSpec.kind === 'required' || eqSpec.kind === 'optional')) {
+        opts[eqSpec.key] = inlineVal;
+        continue;
+      }
     }
 
     if (!token.startsWith('-')) {

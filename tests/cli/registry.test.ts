@@ -18,6 +18,7 @@ import {
 } from '../../src/cli.js';
 import {
   renderLiveStatusHeader,
+  parseEntryArgsToOpts,
   type HeaderSnapshot,
 } from '../../src/interactive.js';
 
@@ -75,6 +76,45 @@ describe('command registry (TOP_GROUPS, COMMANDS, helpers)', () => {
     const parsed = parseCliCommandString('ant-eyes sys time --sync-now');
     expect(parsed?.entry.id).toBe('sys.time');
     expect(parsed?.args).toEqual(['--sync-now']);
+
+    const cronQuoted = parseCliCommandString(
+      'ant-eyes sys cron --action add --preset daily-2am --command "certbot renew -q"',
+    );
+    expect(cronQuoted?.entry.id).toBe('sys.cron');
+    expect(cronQuoted?.args).toEqual([
+      '--action',
+      'add',
+      '--preset',
+      'daily-2am',
+      '--command',
+      'certbot renew -q',
+    ]);
+    const cronJumpOpts = parseEntryArgsToOpts(cronQuoted!.entry, cronQuoted!.args);
+    expect(cronJumpOpts.positional).toEqual([]);
+    expect(cronJumpOpts.opts).toEqual({
+      action: 'add',
+      preset: 'daily-2am',
+      command: 'certbot renew -q',
+    });
+
+    const singleQuoted = parseCliCommandString(
+      "ant-eyes sec rich --action add --kind custom --rule 'rule family=\"ipv4\" service name=\"https\" accept'",
+    );
+    expect(singleQuoted?.entry.id).toBe('sec.rich');
+    expect(singleQuoted?.args).toEqual([
+      '--action',
+      'add',
+      '--kind',
+      'custom',
+      '--rule',
+      'rule family="ipv4" service name="https" accept',
+    ]);
+    const richJumpOpts = parseEntryArgsToOpts(singleQuoted!.entry, singleQuoted!.args);
+    expect(richJumpOpts.opts).toEqual({
+      action: 'add',
+      kind: 'custom',
+      rule: 'rule family="ipv4" service name="https" accept',
+    });
 
     const netCmds = getCommandsByGroup('net');
     expect(netCmds.map((c) => c.id)).toEqual([
@@ -541,6 +581,32 @@ describe('CLI program builder and dispatch', () => {
     );
     expect(statusOut).toContain('防火墙引擎');
     expect(statusOut).toContain('运行中');
+
+    // Verify formatInstallComposeTable shows failed (exit N) rather than 'deployed' when docker compose up -d fails
+    const failedComposeOut = formatCommandOutput(
+      redisEntry,
+      {
+        title: '部署 Redis (redis-6379)',
+        summary: 'Compose 启动失败 (exit=1)',
+        data: {
+          service: 'redis',
+          instanceName: 'redis-6379',
+          imageRef: 'redis:7.4-alpine',
+          port: 6379,
+          bindHost: '127.0.0.1',
+          memLimit: '512m',
+          dir: '/opt/ant-eyes/services/redis-6379',
+          passwordLocation: '/opt/ant-eyes/services/redis-6379/.env',
+          exitCode: 1,
+          stderr: 'pull access denied',
+        },
+        findings: [{ severity: 'crit', title: 'docker compose up -d 执行失败', detail: 'pull access denied' }],
+        nextSteps: [],
+      },
+      { noColor: true },
+    );
+    expect(failedComposeOut).toContain('failed (exit 1)');
+    expect(failedComposeOut).not.toContain('deployed');
   });
 
   it('displays help cleanly with exit code 0 and rejects unknown subcommands with non-zero exit code', async () => {

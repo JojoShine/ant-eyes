@@ -417,12 +417,21 @@ install_node_online_glibc217() {
   tar -xzf "$tarball_path" -C "$dest_dir" --strip-components=1
   rm -rf "$tmp_dir"
 
-  set +u
+  set +eu
   # shellcheck source=/dev/null
-  . "${NVM_DIR}/nvm.sh"
-  nvm use "$full_ver"
-  nvm alias default "$full_ver"
-  set -u
+  . "${NVM_DIR}/nvm.sh" || log_warn "nvm.sh returned non-zero status while loading (continuing)"
+  if declare -F nvm >/dev/null 2>&1 || command -v nvm >/dev/null 2>&1; then
+    nvm use "$full_ver" || log_warn "nvm use ${full_ver} returned non-zero status (activating PATH directly)"
+    nvm alias default "$full_ver" || log_warn "nvm alias default ${full_ver} returned non-zero status"
+  fi
+  if [[ "$(node -v 2>/dev/null || true)" != "${full_ver}"* ]] && [[ -d "${dest_dir}/bin" ]]; then
+    export PATH="${dest_dir}/bin:${PATH}"
+  fi
+  set -eu
+  if ! command -v node >/dev/null 2>&1 || [[ "$(node -v 2>/dev/null || true)" != "${full_ver}"* ]]; then
+    log_err "Failed to activate Node.js ${full_ver} from ${dest_dir}"
+    return 1
+  fi
   log_ok "Installed glibc-217 compatible Node.js ${full_ver} via unofficial builds"
 }
 
@@ -440,13 +449,36 @@ install_node_online_standard() {
     return 0
   fi
 
-  set +u
+  local nvm_install_rc=0 installed_ver="" installed_major=0 stripped="" maj=""
+  set +eu
   # shellcheck source=/dev/null
-  . "${NVM_DIR}/nvm.sh"
+  . "${NVM_DIR}/nvm.sh" || log_warn "nvm.sh returned non-zero status while loading (continuing)"
   export NVM_NODEJS_ORG_MIRROR="${NVM_NODEJS_ORG_MIRROR_DEFAULT}"
-  nvm install "$nvm_target"
-  nvm alias default "$nvm_target"
-  set -u
+  if declare -F nvm >/dev/null 2>&1 || command -v nvm >/dev/null 2>&1; then
+    nvm install "$nvm_target"
+    nvm_install_rc=$?
+    if command -v node >/dev/null 2>&1; then
+      nvm alias default "$nvm_target" || log_warn "nvm alias default ${nvm_target} returned non-zero status"
+    fi
+  else
+    nvm_install_rc=1
+  fi
+  set -eu
+  if command -v node >/dev/null 2>&1; then
+    installed_ver="$(node -v 2>/dev/null || true)"
+    stripped="${installed_ver#v}"
+    maj="${stripped%%.*}"
+    if [[ "$maj" =~ ^[0-9]+$ ]]; then
+      installed_major="$maj"
+    fi
+  fi
+  if (( installed_major < 18 )); then
+    log_err "Failed to install Node.js >= 18 via nvm (exit=${nvm_install_rc}, active=${installed_ver:-none})"
+    return 1
+  fi
+  if [[ "$nvm_install_rc" -ne 0 ]]; then
+    log_warn "nvm install ${nvm_target} exited with ${nvm_install_rc}, but Node.js ${installed_ver} is active (continuing)"
+  fi
   log_ok "Installed Node.js $(node -v) via nvm (${NVM_NODEJS_ORG_MIRROR_DEFAULT})"
 }
 
@@ -686,14 +718,21 @@ run_offline_mode() {
       extract_archive_to_dir "$node_tarball" "${NVM_DIR}/versions/node/${node_ver_dir}"
       upsert_nvm_profile
       if [[ -s "${NVM_DIR}/nvm.sh" ]]; then
-        set +u
+        set +eu
         # shellcheck source=/dev/null
-        . "${NVM_DIR}/nvm.sh"
-        nvm use "$node_ver_dir"
-        nvm alias default "$node_ver_dir"
-        set -u
-      else
+        . "${NVM_DIR}/nvm.sh" || log_warn "nvm.sh returned non-zero status while loading (continuing)"
+        if declare -F nvm >/dev/null 2>&1 || command -v nvm >/dev/null 2>&1; then
+          nvm use "$node_ver_dir" || log_warn "nvm use ${node_ver_dir} returned non-zero status (activating PATH directly)"
+          nvm alias default "$node_ver_dir" || log_warn "nvm alias default ${node_ver_dir} returned non-zero status"
+        fi
+        set -eu
+      fi
+      if [[ "$(node -v 2>/dev/null || true)" != "${node_ver_dir}"* ]] && [[ -d "${NVM_DIR}/versions/node/${node_ver_dir}/bin" ]]; then
         export PATH="${NVM_DIR}/versions/node/${node_ver_dir}/bin:${PATH}"
+      fi
+      if ! command -v node >/dev/null 2>&1; then
+        log_err "Failed to locate offline Node.js binary in ${NVM_DIR}/versions/node/${node_ver_dir}/bin"
+        return 1
       fi
       log_ok "Installed offline Node.js $(node -v)"
     fi

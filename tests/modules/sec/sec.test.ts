@@ -235,6 +235,122 @@ describe('sec/firewall: buildPortRuleCommands and runSecFw', () => {
     expect(ufwDryOpen.findings.some((f) => f.detail.includes('ufw allow 8000:8010/tcp'))).toBe(true);
     expect(ufwDryOpen.findings.some((f) => f.severity === 'warn' && f.detail.includes('temporary'))).toBe(true);
   });
+
+  it('allows closing SSH port 22 only when an active rich-rule or UFW allow-from whitelist covers SSH_CONNECTION IP', async () => {
+    // (a) Closing port 22 STILL blocks when rich rules do not cover client IP (e.g. different CIDR, reject, or other port)
+    const nonMatchingFwdRunner: CommandRunner = async (bin, args) => {
+      if (bin === 'firewall-cmd' && args.includes('--list-rich-rules')) {
+        return makeOkExec(
+          bin,
+          args,
+          [
+            'rule family="ipv4" source address="10.88.1.0/24" port port="80" protocol="tcp" accept',
+            'rule family="ipv4" source address="192.168.50.0/24" port port="22" protocol="tcp" accept',
+            'rule family="ipv4" source address="10.88.1.9" port port="22" protocol="tcp" reject',
+          ].join('\n'),
+        );
+      }
+      return makeOkExec(bin, args, '');
+    };
+    await expect(
+      runSecFw({
+        platform: RHEL_FIREWALLD_PLATFORM,
+        action: 'close',
+        port: '22',
+        proto: 'tcp',
+        yes: true,
+        sshPort: 22,
+        sshConnEnv: '::ffff:10.88.1.9 50000 10.88.1.1 22',
+        runner: nonMatchingFwdRunner,
+      }),
+    ).rejects.toThrow(/SSH/);
+
+    // (b1) Closing port 22 SUCCEEDS when active firewalld rich-rule whitelist covers normalized client IP
+    const fwdExecuted: string[] = [];
+    const matchingFwdRunner: CommandRunner = async (bin, args) => {
+      fwdExecuted.push(`${bin} ${args.join(' ')}`);
+      if (bin === 'firewall-cmd' && args.includes('--list-rich-rules')) {
+        return makeOkExec(
+          bin,
+          args,
+          'rule family="ipv4" source address="10.88.1.0/24" port port="22" protocol="tcp" accept\n',
+        );
+      }
+      return makeOkExec(bin, args, '');
+    };
+    const fwdCloseOk = await runSecFw({
+      platform: RHEL_FIREWALLD_PLATFORM,
+      action: 'close',
+      port: '22',
+      proto: 'tcp',
+      yes: true,
+      sshPort: 22,
+      sshConnEnv: '::ffff:10.88.1.9 50000 10.88.1.1 22',
+      runner: matchingFwdRunner,
+    });
+    expect(fwdCloseOk.findings.some((f) => f.severity === 'ok')).toBe(true);
+    expect(fwdExecuted).toContain('firewall-cmd --permanent --remove-port=22/tcp');
+
+    // (b2) UFW: Anywhere does NOT satisfy whitelist, but explicit allow-from CIDR covering client IP DOES
+    const ufwOnlyAnywhereRunner: CommandRunner = async (bin, args) => {
+      if (bin === 'ufw' && args[0] === 'status') {
+        return makeOkExec(
+          bin,
+          args,
+          [
+            'Status: active',
+            'To                         Action      From',
+            '--                         ------      ----',
+            '22/tcp                     ALLOW IN    Anywhere',
+          ].join('\n'),
+        );
+      }
+      return makeOkExec(bin, args, '');
+    };
+    await expect(
+      runSecFw({
+        platform: DEBIAN_UFW_PLATFORM,
+        action: 'close',
+        port: '22',
+        proto: 'tcp',
+        yes: true,
+        sshPort: 22,
+        sshConnEnv: '::ffff:10.88.1.9 50000 10.88.1.1 22',
+        runner: ufwOnlyAnywhereRunner,
+      }),
+    ).rejects.toThrow(/SSH/);
+
+    const ufwAllowedRunner: CommandRunner = async (bin, args) => {
+      if (bin === 'ufw' && args[0] === 'status') {
+        return makeOkExec(
+          bin,
+          args,
+          [
+            'Status: active',
+            'To                         Action      From',
+            '--                         ------      ----',
+            '22/tcp                     ALLOW IN    10.88.1.0/24',
+            '22/tcp                     ALLOW IN    Anywhere',
+          ].join('\n'),
+        );
+      }
+      return makeOkExec(bin, args, '');
+    };
+    const ufwCloseOk = await runSecFw({
+      platform: DEBIAN_UFW_PLATFORM,
+      action: 'close',
+      port: '22',
+      proto: 'tcp',
+      yes: true,
+      sshPort: 22,
+      sshConnEnv: '::ffff:10.88.1.9 50000 10.88.1.1 22',
+      runner: ufwAllowedRunner,
+    });
+    expect(ufwCloseOk.findings.some((f) => f.severity === 'ok')).toBe(true);
+    expect(ufwCloseOk.data).toMatchObject({
+      executedCommands: ['ufw delete allow 22/tcp'],
+    });
+  });
 });
 
 describe('sec/rich: buildRichRule, buildRichCommands, and runSecRich', () => {
@@ -706,6 +822,154 @@ describe('sec/acl: POSIX ACL, ipset, and TCP Wrappers', () => {
         'firewall-cmd --reload',
       ],
     });
+  });
+
+  it('supports ipset hash:mac validation/bind, IPv6 ipset bind family, and skips ensureCommand on POSIX ACL --dry-run', async () => {
+    const macRunner: CommandRunner = async (bin, args) => {
+      if (bin === 'firewall-cmd' && args.includes('--info-ipset=mac-allow')) {
+        return makeOkExec(bin, args, 'mac-allow\n  type: hash:mac\n  entries:\n    aa:bb:cc:dd:ee:ff\n');
+      }
+      if (bin === 'firewall-cmd' && args.includes('--info-ipset=trusted-v6')) {
+        return makeOkExec(
+          bin,
+          args,
+          'trusted-v6\n  type: hash:net\n  options: family=inet6\n  entries:\n    2001:db8::/32\n',
+        );
+      }
+      return makeOkExec(bin, args, '');
+    };
+
+    // hash:mac accepts valid MACs via explicit --type or --info-ipset inference and rejects invalid inputs
+    const macAdd = await runSecAcl({
+      kind: 'ipset',
+      action: 'add',
+      name: 'mac-allow',
+      ipsetType: 'hash:mac',
+      entry: 'AA:BB:CC:DD:EE:FF',
+      platform: RHEL_FIREWALLD_PLATFORM,
+      dryRun: true,
+      runner: macRunner,
+    });
+    expect(macAdd.data).toMatchObject({
+      plannedCommands: [
+        'firewall-cmd --permanent --ipset=mac-allow --add-entry=AA:BB:CC:DD:EE:FF',
+        'firewall-cmd --reload',
+      ],
+    });
+
+    const macRemoveInferred = await runSecAcl({
+      kind: 'ipset',
+      action: 'remove',
+      name: 'mac-allow',
+      entry: 'aa:bb:cc:dd:ee:ff',
+      platform: RHEL_FIREWALLD_PLATFORM,
+      dryRun: true,
+      runner: macRunner,
+    });
+    expect(macRemoveInferred.data).toMatchObject({
+      plannedCommands: [
+        'firewall-cmd --permanent --ipset=mac-allow --remove-entry=aa:bb:cc:dd:ee:ff',
+        'firewall-cmd --reload',
+      ],
+    });
+
+    await expect(
+      runSecAcl({
+        kind: 'ipset',
+        action: 'add',
+        name: 'mac-allow',
+        ipsetType: 'hash:mac',
+        entry: 'not-a-mac',
+        platform: RHEL_FIREWALLD_PLATFORM,
+        dryRun: true,
+        runner: macRunner,
+      }),
+    ).rejects.toThrow(/MAC/);
+
+    await expect(
+      runSecAcl({
+        kind: 'ipset',
+        action: 'add',
+        name: 'mac-allow',
+        ipsetType: 'hash:mac',
+        entry: '10.0.0.1',
+        platform: RHEL_FIREWALLD_PLATFORM,
+        dryRun: true,
+        runner: macRunner,
+      }),
+    ).rejects.toThrow(/MAC/);
+
+    // hash:mac bind omits family="..." so rule applies across IPv4/IPv6
+    const macBind = await runSecAcl({
+      kind: 'ipset',
+      action: 'bind',
+      name: 'mac-allow',
+      policy: 'accept',
+      platform: RHEL_FIREWALLD_PLATFORM,
+      dryRun: true,
+      runner: macRunner,
+    });
+    expect(macBind.data).toMatchObject({
+      plannedCommands: [
+        'firewall-cmd --permanent --add-rich-rule=rule source ipset="mac-allow" accept',
+        'firewall-cmd --reload',
+      ],
+    });
+
+    // IPv6 ipset bind emits family="ipv6"
+    const v6Bind = await runSecAcl({
+      kind: 'ipset',
+      action: 'bind',
+      name: 'trusted-v6',
+      policy: 'drop',
+      platform: RHEL_FIREWALLD_PLATFORM,
+      dryRun: true,
+      runner: macRunner,
+    });
+    expect(v6Bind.data).toMatchObject({
+      plannedCommands: [
+        'firewall-cmd --permanent --add-rich-rule=rule family="ipv6" source ipset="trusted-v6" drop',
+        'firewall-cmd --reload',
+      ],
+    });
+
+    // POSIX ACL --dry-run skips ensureCommand repo probing even when getfacl/setfacl are missing
+    const dryAclCalls: { bin: string; args: string[]; dryRun?: boolean }[] = [];
+    const dryAclRunner: CommandRunner = async (bin, args, opts) => {
+      dryAclCalls.push({ bin, args, dryRun: opts?.dryRun });
+      return makeOkExec(bin, args, '');
+    };
+    const posixListDry = await runSecAcl({
+      kind: 'posix',
+      action: 'list',
+      targetPath: '/var/log/nginx',
+      platform: DEBIAN_UFW_PLATFORM,
+      dryRun: true,
+      commandExistsFn: async () => false,
+      runner: dryAclRunner,
+    });
+    expect(posixListDry.summary).toContain('DRY-RUN');
+    expect(posixListDry.data).toMatchObject({
+      plannedCommands: ['getfacl -p /var/log/nginx'],
+      dryRun: true,
+    });
+
+    const posixGrantDry = await runSecAcl({
+      kind: 'posix',
+      action: 'grant',
+      targetPath: '/var/log/nginx',
+      entry: 'u:app:r-x',
+      platform: DEBIAN_UFW_PLATFORM,
+      dryRun: true,
+      commandExistsFn: async () => false,
+      runner: dryAclRunner,
+    });
+    expect(posixGrantDry.summary).toContain('DRY-RUN');
+    expect(posixGrantDry.data).toMatchObject({
+      plannedCommands: ['setfacl -m u:app:r-x /var/log/nginx'],
+      dryRun: true,
+    });
+    expect(dryAclCalls.some((c) => c.bin === 'apt-get' || c.bin === 'dnf')).toBe(false);
   });
 });
 

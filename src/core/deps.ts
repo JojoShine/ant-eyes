@@ -149,7 +149,7 @@ export async function checkRepoHealth(
   platform: PlatformInfo,
   runner: Runner = runCommand,
   opts: RepoHealthOptions = {},
-): Promise<{ healthy: boolean; hasOfflineRepo: boolean; detail: string }> {
+): Promise<{ healthy: boolean; hasOfflineRepo: boolean; offlineOnly: boolean; detail: string }> {
   const fileExists = opts.fileExists ?? defaultFileExists;
   const offlineConfigPath = getOfflineConfigPath(platform, opts.paths);
   const hasOfflineRepo = await fileExists(offlineConfigPath);
@@ -158,6 +158,7 @@ export async function checkRepoHealth(
     return {
       healthy: false,
       hasOfflineRepo,
+      offlineOnly: false,
       detail: '未检测到可用包管理器 (dnf/yum/apt-get)',
     };
   }
@@ -167,6 +168,7 @@ export async function checkRepoHealth(
     return {
       healthy: false,
       hasOfflineRepo,
+      offlineOnly: false,
       detail: '不支持的包管理器',
     };
   }
@@ -176,6 +178,7 @@ export async function checkRepoHealth(
     return {
       healthy: true,
       hasOfflineRepo,
+      offlineOnly: false,
       detail: `${probe.bin} 仓库元数据可用`,
     };
   }
@@ -190,6 +193,7 @@ export async function checkRepoHealth(
         return {
           healthy: true,
           hasOfflineRepo: true,
+          offlineOnly: true,
           detail: '本地离线仓库源 (ant-eyes-offline) 可用',
         };
       }
@@ -199,6 +203,7 @@ export async function checkRepoHealth(
   return {
     healthy: false,
     hasOfflineRepo,
+    offlineOnly: false,
     detail: mainRes.stderr.trim() || mainRes.stdout.trim() || `${probe.bin} exited with code ${mainRes.code}`,
   };
 }
@@ -268,11 +273,24 @@ function buildInstallCommand(
   pkgManager: PlatformInfo['pkgManager'],
   packageName: string,
   offlineOnly = false,
+  offlineConfigPath?: string,
 ): { bin: string; args: string[]; env?: NodeJS.ProcessEnv } {
   if (pkgManager === 'apt') {
+    const args =
+      offlineOnly && offlineConfigPath
+        ? [
+            'install',
+            '-y',
+            '-o',
+            `Dir::Etc::sourcelist=${offlineConfigPath}`,
+            '-o',
+            'Dir::Etc::sourceparts=-',
+            packageName,
+          ]
+        : ['install', '-y', packageName];
     return {
       bin: 'apt-get',
-      args: ['install', '-y', packageName],
+      args,
       env: { DEBIAN_FRONTEND: 'noninteractive' },
     };
   }
@@ -299,8 +317,21 @@ async function runInstallPackage(
   runner: Runner,
   dryRun: boolean,
   hasOfflineRepo: boolean,
+  offlineOnly: boolean,
+  offlineConfigPath: string,
   actions: string[],
 ): Promise<boolean> {
+  if (offlineOnly) {
+    const offlineCmd = buildInstallCommand(platform.pkgManager, packageName, true, offlineConfigPath);
+    const offRes = await runner(offlineCmd.bin, offlineCmd.args, {
+      dryRun,
+      env: offlineCmd.env,
+      timeoutMs: 60000,
+    });
+    actions.push(offRes.command || `${offlineCmd.bin} ${offlineCmd.args.join(' ')}`);
+    return offRes.code === 0;
+  }
+
   const cmd = buildInstallCommand(platform.pkgManager, packageName, false);
   const res = await runner(cmd.bin, cmd.args, { dryRun, env: cmd.env, timeoutMs: 60000 });
   actions.push(res.command || `${cmd.bin} ${cmd.args.join(' ')}`);
@@ -308,9 +339,13 @@ async function runInstallPackage(
     return true;
   }
 
-  if (hasOfflineRepo && (platform.pkgManager === 'yum' || platform.pkgManager === 'dnf')) {
-    const offlineCmd = buildInstallCommand(platform.pkgManager, packageName, true);
-    const offRes = await runner(offlineCmd.bin, offlineCmd.args, { dryRun, timeoutMs: 60000 });
+  if (hasOfflineRepo) {
+    const offlineCmd = buildInstallCommand(platform.pkgManager, packageName, true, offlineConfigPath);
+    const offRes = await runner(offlineCmd.bin, offlineCmd.args, {
+      dryRun,
+      env: offlineCmd.env,
+      timeoutMs: 60000,
+    });
     actions.push(offRes.command || `${offlineCmd.bin} ${offlineCmd.args.join(' ')}`);
     return offRes.code === 0;
   }
@@ -375,12 +410,15 @@ export async function ensureCommand(
       };
     }
 
+    const offlineConfigPath = getOfflineConfigPath(platform, opts.paths);
     const ok = await runInstallPackage(
       platform,
       packageName,
       runner,
       dryRun,
       health.hasOfflineRepo,
+      health.offlineOnly,
+      offlineConfigPath,
       actions,
     );
     if (ok) {
@@ -489,6 +527,8 @@ export async function ensureCommand(
     runner,
     dryRun,
     false,
+    false,
+    getOfflineConfigPath(platform, opts.paths),
     actions,
   );
   if (installedAfterSwitch) {

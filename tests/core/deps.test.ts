@@ -440,4 +440,259 @@ describe('sys/repo mirror, offline repo generation, dry-run, and restore', () =>
     expect(await fs.readFile(sourcesFile, 'utf8')).toBe(origSources);
     expect(await fs.readdir(aptListDir)).toContain('ubuntu.sources');
   });
+
+  it('matches Ubuntu codenames by major version prefix for point-release and major-only VERSION_IDs', () => {
+    expect(generateMirrorConfigs({ ...ubuntuPlatform, versionId: '18.04.6' }, 'aliyun')[0].content).toContain('bionic');
+    expect(generateMirrorConfigs({ ...ubuntuPlatform, versionId: '18' }, 'aliyun')[0].content).toContain('bionic');
+    expect(generateMirrorConfigs({ ...ubuntuPlatform, versionId: '20.04.6' }, 'aliyun')[0].content).toContain('focal');
+    expect(generateMirrorConfigs({ ...ubuntuPlatform, versionId: '20' }, 'aliyun')[0].content).toContain('focal');
+    expect(generateMirrorConfigs({ ...ubuntuPlatform, versionId: '22.04.4' }, 'aliyun')[0].content).toContain('jammy');
+    expect(generateMirrorConfigs({ ...ubuntuPlatform, versionId: '24.04.1' }, 'aliyun')[0].content).toContain('noble');
+    expect(generateMirrorConfigs({ ...ubuntuPlatform, versionId: '24' }, 'aliyun')[0].content).toContain('noble');
+  });
+
+  it('surfaces warn findings when load-offline or restore metadata refresh fails or offline repo lacks index', async () => {
+    const dir = await makeTempDir();
+    const yumDir = path.join(dir, 'yum.repos.d');
+    const offlineDir = path.join(dir, 'offline-repo');
+    await fs.mkdir(yumDir, { recursive: true });
+    await fs.mkdir(offlineDir, { recursive: true });
+    await fs.writeFile(path.join(yumDir, 'CentOS-Base.repo.ant-eyes.bak.20261213000000'), '[base]\n', 'utf8');
+
+    const paths: RepoPaths = { yumReposDir: yumDir, defaultOfflineDir: offlineDir };
+    const failingRefreshRunner = async (bin: string, args: string[]): Promise<ExecResult> => ({
+      code: 1,
+      stdout: '',
+      stderr: 'Cannot open repomd.xml',
+      command: `${bin} ${args.join(' ')}`,
+      dryRun: false,
+    });
+
+    const loadRes = await runSysRepo({
+      action: 'load-offline',
+      offlineDir,
+      yes: true,
+      platform: centos7Platform,
+      paths,
+      runner: failingRefreshRunner,
+    });
+    expect(loadRes.findings.some((f) => f.severity === 'warn')).toBe(true);
+    expect(loadRes.findings.some((f) => f.severity === 'ok')).toBe(false);
+
+    // Even if runner succeeds, missing repodata/Packages.gz index must surface warn
+    const loadMissingIndexRes = await runSysRepo({
+      action: 'load-offline',
+      offlineDir,
+      yes: true,
+      platform: centos7Platform,
+      paths,
+      runner: async (bin, args) => ({
+        code: 0,
+        stdout: '',
+        stderr: '',
+        command: `${bin} ${args.join(' ')}`,
+        dryRun: false,
+      }),
+    });
+    expect(loadMissingIndexRes.findings.some((f) => f.severity === 'warn')).toBe(true);
+    expect(loadMissingIndexRes.findings.some((f) => f.severity === 'ok')).toBe(false);
+
+    const restoreRes = await runSysRepo({
+      action: 'restore',
+      yes: true,
+      platform: centos7Platform,
+      paths,
+      runner: failingRefreshRunner,
+    });
+    expect(restoreRes.findings.some((f) => f.severity === 'warn')).toBe(true);
+    expect(restoreRes.findings.some((f) => f.severity === 'ok')).toBe(false);
+  });
+
+  it('blocks switch, load-offline, and restore writes when neither yes nor confirm approval is provided', async () => {
+    const dir = await makeTempDir();
+    const yumDir = path.join(dir, 'yum.repos.d');
+    const offlineDir = path.join(dir, 'offline-repo');
+    await fs.mkdir(yumDir, { recursive: true });
+    await fs.mkdir(offlineDir, { recursive: true });
+    const origRepo = '[base]\nname=orig\n';
+    await fs.writeFile(path.join(yumDir, 'CentOS-Base.repo'), origRepo, 'utf8');
+    await fs.writeFile(path.join(yumDir, 'CentOS-Base.repo.ant-eyes.bak.20261213000000'), '[bak]\n', 'utf8');
+
+    let runnerCalled = false;
+    const runner = async (bin: string, args: string[]): Promise<ExecResult> => {
+      runnerCalled = true;
+      return { code: 0, stdout: '', stderr: '', command: `${bin} ${args.join(' ')}`, dryRun: false };
+    };
+    const paths: RepoPaths = { yumReposDir: yumDir, defaultOfflineDir: offlineDir };
+
+    // Missing both yes and confirm
+    const switchNoConsent = await runSysRepo({ action: 'switch', platform: centos7Platform, paths, runner });
+    const loadNoConsent = await runSysRepo({ action: 'load-offline', offlineDir, platform: centos7Platform, paths, runner });
+    const restoreNoConsent = await runSysRepo({ action: 'restore', platform: centos7Platform, paths, runner });
+
+    // Explicit confirm -> false
+    const switchDeclined = await runSysRepo({
+      action: 'switch',
+      confirm: async () => false,
+      platform: centos7Platform,
+      paths,
+      runner,
+    });
+    const loadDeclined = await runSysRepo({
+      action: 'load-offline',
+      offlineDir,
+      confirm: async () => false,
+      platform: centos7Platform,
+      paths,
+      runner,
+    });
+    const restoreDeclined = await runSysRepo({
+      action: 'restore',
+      confirm: async () => false,
+      platform: centos7Platform,
+      paths,
+      runner,
+    });
+
+    for (const res of [switchNoConsent, loadNoConsent, restoreNoConsent, switchDeclined, loadDeclined, restoreDeclined]) {
+      expect(res.findings.some((f) => f.severity === 'warn')).toBe(true);
+      expect((res.data as { cancelled?: boolean }).cancelled).toBe(true);
+    }
+    expect(runnerCalled).toBe(false);
+    expect(await fs.readFile(path.join(yumDir, 'CentOS-Base.repo'), 'utf8')).toBe(origRepo);
+    expect(await fs.readdir(yumDir)).not.toContain('ant-eyes-offline.repo');
+
+    // Explicit confirm -> true allows write action
+    const switchApproved = await runSysRepo({
+      action: 'switch',
+      mirror: 'aliyun',
+      confirm: async () => true,
+      platform: centos7Platform,
+      paths,
+      runner,
+    });
+    expect(switchApproved.findings.some((f) => f.severity === 'ok')).toBe(true);
+    expect(runnerCalled).toBe(true);
+  });
+
+  it('targets ant-eyes-offline immediately in L2 install when primary yum/dnf repos failed', async () => {
+    const dir = await makeTempDir();
+    const yumDir = path.join(dir, 'yum.repos.d');
+    await fs.mkdir(yumDir, { recursive: true });
+    await fs.writeFile(path.join(yumDir, 'ant-eyes-offline.repo'), '[ant-eyes-offline]\nbaseurl=file:///opt/ant-eyes/offline-repo\n');
+
+    const commands: string[] = [];
+    const runner = async (bin: string, args: string[]): Promise<ExecResult> => {
+      const cmd = `${bin} ${args.join(' ')}`;
+      commands.push(cmd);
+      if (args.includes('makecache')) {
+        if (args.some((a) => a.includes('ant-eyes-offline'))) {
+          return { code: 0, stdout: 'offline ok', stderr: '', command: cmd, dryRun: false };
+        }
+        return { code: 1, stdout: '', stderr: 'default repo unreachable', command: cmd, dryRun: false };
+      }
+      if (args.includes('install')) {
+        // Must target ant-eyes-offline directly on the first install attempt
+        expect(args).toContain('--disablerepo=*');
+        expect(args).toContain('--enablerepo=ant-eyes-offline');
+        return { code: 0, stdout: 'installed from offline', stderr: '', command: cmd, dryRun: false };
+      }
+      return { code: 1, stdout: '', stderr: 'unexpected', command: cmd, dryRun: false };
+    };
+
+    const res = await ensureCommand('iostat', {
+      platform: centos7Platform,
+      global: { autoInstall: true },
+      commandExistsFn: async () => false,
+      paths: { yumReposDir: yumDir },
+      runner,
+    });
+
+    expect(res.status).toBe('installed');
+    const installCmds = commands.filter((c) => c.includes('install'));
+    expect(installCmds).toHaveLength(1);
+    expect(installCmds[0]).toContain('--enablerepo=ant-eyes-offline');
+  });
+
+  it('removes newly created sources.list and CentOS-Base.repo during restore when absent before switch', async () => {
+    const dir = await makeTempDir();
+    const aptDir = path.join(dir, 'apt');
+    const aptListDir = path.join(aptDir, 'sources.list.d');
+    const sourcesFile = path.join(aptDir, 'sources.list');
+    await fs.mkdir(aptListDir, { recursive: true });
+    const origUbuntuSources = 'Types: deb\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: noble\n';
+    await fs.writeFile(path.join(aptListDir, 'ubuntu.sources'), origUbuntuSources, 'utf8');
+
+    const paths: RepoPaths = {
+      aptSourcesFile: sourcesFile,
+      aptSourcesListDir: aptListDir,
+    };
+    const noopRunner = async (bin: string, args: string[]): Promise<ExecResult> => ({
+      code: 0,
+      stdout: '',
+      stderr: '',
+      command: `${bin} ${args.join(' ')}`,
+      dryRun: false,
+    });
+
+    const ubuntu24: PlatformInfo = { ...ubuntuPlatform, versionId: '24.04' };
+    await runSysRepo({
+      action: 'switch',
+      mirror: 'tuna',
+      yes: true,
+      platform: ubuntu24,
+      paths,
+      runner: noopRunner,
+    });
+    expect(await fs.readFile(sourcesFile, 'utf8')).toContain('noble');
+    expect(await fs.readdir(aptListDir)).not.toContain('ubuntu.sources');
+
+    await runSysRepo({
+      action: 'restore',
+      yes: true,
+      platform: ubuntu24,
+      paths,
+      runner: noopRunner,
+    });
+    await expect(fs.access(sourcesFile)).rejects.toThrow();
+    expect(await fs.readFile(path.join(aptListDir, 'ubuntu.sources'), 'utf8')).toBe(origUbuntuSources);
+
+    // Also verify CentOS-Base.repo is removed when absent prior to switch (only local.repo existed)
+    const yumDir = path.join(dir, 'yum.repos.d');
+    await fs.mkdir(yumDir, { recursive: true });
+    await fs.writeFile(path.join(yumDir, 'local.repo'), '[local]\nbaseurl=file:///mnt\n', 'utf8');
+    await runSysRepo({
+      action: 'switch',
+      mirror: 'aliyun',
+      yes: true,
+      platform: centos7Platform,
+      paths: { yumReposDir: yumDir },
+      runner: noopRunner,
+    });
+    expect(await fs.readdir(yumDir)).toContain('CentOS-Base.repo');
+    await runSysRepo({
+      action: 'restore',
+      yes: true,
+      platform: centos7Platform,
+      paths: { yumReposDir: yumDir },
+      runner: noopRunner,
+    });
+    expect(await fs.readdir(yumDir)).not.toContain('CentOS-Base.repo');
+    expect(await fs.readFile(path.join(yumDir, 'local.repo'), 'utf8')).toBe('[local]\nbaseurl=file:///mnt\n');
+
+    // Untouched user sources.list with no backups must NOT be removed by restore
+    const untouchedSources = path.join(dir, 'untouched-sources.list');
+    const untouchedListDir = path.join(dir, 'untouched-sources.list.d');
+    await fs.mkdir(untouchedListDir, { recursive: true });
+    await fs.writeFile(untouchedSources, 'deb http://archive.ubuntu.com/ubuntu jammy main\n', 'utf8');
+    const noBakRestore = await runSysRepo({
+      action: 'restore',
+      yes: true,
+      platform: ubuntu24,
+      paths: { aptSourcesFile: untouchedSources, aptSourcesListDir: untouchedListDir },
+      runner: noopRunner,
+    });
+    expect(noBakRestore.findings.some((f) => f.severity === 'warn')).toBe(true);
+    expect(await fs.readFile(untouchedSources, 'utf8')).toContain('archive.ubuntu.com');
+  });
 });

@@ -3,14 +3,18 @@ import { validateIpOrCidr, validatePortSpec } from '../../core/guard.js';
 import type { Finding, ModuleResult } from '../../core/types.js';
 import {
   C_ENV,
+  assertIpNotMatchingSshClient,
   buildCancelledResult,
   buildUnsupportedFirewallResult,
   buildWriteFailureResult,
   checkWriteConsent,
+  detectCurrentSshPort,
   executePlannedCommands,
   formatPlannedCommands,
   ipFamilyForSpec,
   normalizeIpLiteral,
+  portSpecCoversPort,
+  readFileSafe,
   resolveFirewallEngine,
   type PlannedCommand,
   type SecCommonOptions,
@@ -47,6 +51,8 @@ export interface SecRichOptions extends SecCommonOptions {
   limit?: string;
   rule?: string;
   index?: number;
+  sshPort?: number;
+  sshdConfigRaw?: string;
 }
 
 const RATE_LIMIT_RE = /^[1-9]\d*\/[smhd]$/;
@@ -365,6 +371,18 @@ export async function runSecRich(opts: SecRichOptions = {}): Promise<ModuleResul
     };
 
     const { commands, warning } = buildRichCommands(engine, spec);
+
+    if (spec.kind === 'deny-src' && spec.cidr) {
+      const sshdRaw =
+        opts.sshdConfigRaw !== undefined
+          ? opts.sshdConfigRaw
+          : (await readFileSafe('/etc/ssh/sshd_config', opts.readFileFn)) ?? '';
+      const sshPort = opts.sshPort ?? detectCurrentSshPort(sshdRaw, opts.sshConnEnv);
+      if (spec.port === undefined || portSpecCoversPort(spec.port, sshPort)) {
+        assertIpNotMatchingSshClient(spec.cidr, opts.sshConnEnv, 'add deny-src rich rule');
+      }
+    }
+
     if (commands.length === 0) {
       return {
         title: `添加富规则 (sec rich — ${engine})`,

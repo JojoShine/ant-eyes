@@ -230,4 +230,66 @@ describe('interactive home and group menus', () => {
     logSpy.mockRestore();
     expect(mockSelect).not.toHaveBeenCalled();
   });
+
+  it('handles undefined text prompt values on immediate Enter without crashing and uses initialValue 22 for rich forward-port', async () => {
+    const { startInteractiveGroup } = await import('../../src/interactive.js');
+
+    // Navigate sec -> sec.rich -> add -> forward-port -> stay (jump prompt) -> submenu back
+    mockSelect
+      .mockResolvedValueOnce('sec.rich')
+      .mockResolvedValueOnce('add')
+      .mockResolvedValueOnce('forward-port')
+      .mockResolvedValueOnce('__stay__')
+      .mockResolvedValueOnce('__back__');
+
+    // Simulate @clack/core calling validate(undefined) on immediate Enter, and returning undefined for optional taIn
+    const capturedPortOpts: { initialValue?: string; defaultValue?: string }[] = [];
+    mockText
+      .mockImplementationOnce(async (opts: { validate?: (v: string | undefined) => unknown; initialValue?: string; defaultValue?: string }) => {
+        capturedPortOpts.push({ initialValue: opts.initialValue, defaultValue: opts.defaultValue });
+        // Immediate Enter with initialValue='22'
+        expect(opts.validate?.(opts.initialValue)).toBeUndefined();
+        // Verify validator also handles undefined gracefully without TypeError
+        expect(() => opts.validate?.(undefined)).not.toThrow();
+        return opts.initialValue ?? '22';
+      })
+      .mockImplementationOnce(async (opts: { validate?: (v: string | undefined) => unknown }) => {
+        expect(() => opts.validate?.(undefined)).not.toThrow();
+        return '80';
+      })
+      .mockImplementationOnce(async (opts: { validate?: (v: string | undefined) => unknown }) => {
+        // Optional target IP: immediate Enter passes undefined to validate and returns undefined
+        expect(opts.validate?.(undefined)).toBeUndefined();
+        return undefined;
+      });
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await startInteractiveGroup('sec', { noColor: true, dryRun: true });
+    logSpy.mockRestore();
+
+    expect(capturedPortOpts[0]?.initialValue).toBe('22');
+    expect(capturedPortOpts[0]?.defaultValue).toBeUndefined();
+
+    // Also verify sec.cert -> issue handles immediate Enter (undefined domain/email) without TypeError
+    vi.clearAllMocks();
+    mockSelect
+      .mockResolvedValueOnce('sec.cert')
+      .mockResolvedValueOnce('issue')
+      .mockResolvedValueOnce('nginx')
+      .mockResolvedValueOnce('__back__');
+    mockText
+      .mockImplementationOnce(async (opts: { validate?: (v: string | undefined) => unknown }) => {
+        expect(() => opts.validate?.(undefined)).not.toThrow();
+        return undefined;
+      })
+      .mockImplementationOnce(async (opts: { validate?: (v: string | undefined) => unknown }) => {
+        expect(() => opts.validate?.(undefined)).not.toThrow();
+        return undefined;
+      });
+
+    const logSpy2 = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await startInteractiveGroup('sec', { noColor: true, dryRun: true });
+    logSpy2.mockRestore();
+    expect(mockLogError).toHaveBeenCalled();
+  });
 });

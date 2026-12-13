@@ -506,10 +506,11 @@ function parseDeleteIndex(rawOpts: ExtraOpts): number | undefined {
 
 function formatSecFwTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
   const rawData = result.data as { status?: FwStatusData } & Partial<FwStatusData> | undefined;
-  const status = rawData?.status ?? (typeof rawData?.engine === 'string' ? (rawData as FwStatusData) : undefined);
-  if (!status || !status.engine) {
+  const candidate = rawData?.status ?? rawData;
+  if (!candidate || typeof candidate.engine !== 'string' || typeof candidate.active !== 'boolean') {
     return '';
   }
+  const status = candidate as FwStatusData;
   const rows: string[][] = [
     ['防火墙引擎', status.engine],
     ['运行状态', status.active ? '运行中' : '未激活'],

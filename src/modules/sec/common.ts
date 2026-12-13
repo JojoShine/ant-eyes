@@ -2,7 +2,11 @@ import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import net from 'node:net';
 import { runCommand } from '../../core/exec.js';
-import { validatePortSpec } from '../../core/guard.js';
+import {
+  assertSshNotLockedOut,
+  extractSshClientIp,
+  validatePortSpec,
+} from '../../core/guard.js';
 import { detectPlatform, type FirewallEngine, type PlatformInfo } from '../../core/platform.js';
 import type {
   CommandRunner,
@@ -131,18 +135,44 @@ export function detectCurrentSshPort(sshdConfigRaw?: string, sshConnEnv?: string
     }
   }
 
-  if (sshdPorts.length > 0) {
-    if (sshConnPort !== null && sshdPorts.includes(sshConnPort)) {
-      return sshConnPort;
-    }
-    return sshdPorts[0];
-  }
-
   if (sshConnPort !== null) {
     return sshConnPort;
   }
 
+  if (sshdPorts.length > 0) {
+    return sshdPorts[0];
+  }
+
   return 22;
+}
+
+/**
+ * Prevent locking out the active SSH session when adding a ban/deny rule for `ipOrCidr`.
+ * Unconditionally checks `$SSH_CONNECTION` client IP (normalizing IPv4-mapped `::ffff:` addresses).
+ */
+export function assertIpNotMatchingSshClient(
+  ipOrCidr: string,
+  sshConnEnv?: string,
+  actionLabel = 'block',
+): void {
+  const clientIp = extractSshClientIp(sshConnEnv);
+  if (!clientIp) {
+    return;
+  }
+
+  let matchesActiveSshClient = false;
+  try {
+    assertSshNotLockedOut(22, 22, [ipOrCidr], sshConnEnv);
+    matchesActiveSshClient = true;
+  } catch {
+    matchesActiveSshClient = false;
+  }
+
+  if (matchesActiveSshClient) {
+    throw new Error(
+      `SSH anti-lockout check failed: cannot ${actionLabel} ${ipOrCidr} because it matches active SSH client IP ${clientIp}. Remove your management IP from the target range.`,
+    );
+  }
 }
 
 /**

@@ -57,6 +57,10 @@ const ANSI = {
   cyan: '\x1b[36m',
 } as const;
 
+function safeTrim(val: unknown): string {
+  return typeof val === 'string' ? val.trim() : '';
+}
+
 function shouldUseColor(noColor?: boolean): boolean {
   if (noColor) {
     return false;
@@ -378,19 +382,19 @@ async function runInteractiveSysCron(
       const customExpr = await text({
         message: '请输入 5 字段 Cron 表达式 (分 时 日 月 周):',
         placeholder: '0 2 * * *',
-        validate: (val) => (validateCronExpr(val.trim()) ? undefined : '请输入合法的 5 字段 Cron 表达式'),
+        validate: (val) => (validateCronExpr(safeTrim(val)) ? undefined : '请输入合法的 5 字段 Cron 表达式'),
       });
       if (isCancel(customExpr)) {
         return null;
       }
-      expr = customExpr.trim();
+      expr = safeTrim(customExpr);
     }
 
     const cmdInput = await text({
       message: '请输入要定时执行的命令:',
       placeholder: '/usr/local/bin/backup.sh',
       validate: (val) =>
-        validateCronCommand(val.trim())
+        validateCronCommand(safeTrim(val))
           ? undefined
           : '命令不能为空且禁止包含控制字符或 Shell 注入符号 (;|&$`<>)',
     });
@@ -402,7 +406,7 @@ async function runInteractiveSysCron(
       ...globalOpts,
       action: 'add',
       expr,
-      command: cmdInput.trim(),
+      command: safeTrim(cmdInput),
       confirm: confirmFn,
     });
   }
@@ -478,12 +482,12 @@ async function runInteractiveSysTime(
       const customTz = await text({
         message: '请输入 IANA 时区名称:',
         placeholder: 'America/New_York',
-        validate: (val) => (validateTimezone(val.trim()) ? undefined : '请输入合法的 IANA 时区名称'),
+        validate: (val) => (validateTimezone(safeTrim(val)) ? undefined : '请输入合法的 IANA 时区名称'),
       });
       if (isCancel(customTz)) {
         return null;
       }
-      setTimezone = customTz.trim();
+      setTimezone = safeTrim(customTz);
     }
 
     return runSysTime({ ...globalOpts, setTimezone, confirm: confirmFn });
@@ -540,7 +544,7 @@ async function runInteractiveSysDisk(
     initialValue: '/data',
     validate: (val) => {
       try {
-        normalizeMountPoint(val.trim());
+        normalizeMountPoint(safeTrim(val));
         return undefined;
       } catch {
         return '请输入安全的绝对路径 (如 /data)';
@@ -567,7 +571,7 @@ async function runInteractiveSysDisk(
     ...globalOpts,
     action: 'mount',
     device: devChoice,
-    mountPoint: mountInput.trim(),
+    mountPoint: safeTrim(mountInput),
     fsType,
     confirm: confirmFn,
   });
@@ -620,7 +624,7 @@ async function runInteractiveSysRepo(
     const offlineDir = await text({
       message: '请输入本地离线仓库目录路径:',
       initialValue: '/opt/ant-eyes/offline-repo',
-      validate: (val) => (val.trim().startsWith('/') ? undefined : '请输入绝对路径'),
+      validate: (val) => (safeTrim(val).startsWith('/') ? undefined : '请输入绝对路径'),
     });
     if (isCancel(offlineDir)) {
       return null;
@@ -628,7 +632,7 @@ async function runInteractiveSysRepo(
     return runSysRepo({
       ...globalOpts,
       action: 'load-offline',
-      offlineDir: offlineDir.trim(),
+      offlineDir: safeTrim(offlineDir),
       confirm: confirmFn,
     });
   }
@@ -644,7 +648,7 @@ async function runInteractiveNetProbe(
     placeholder: '127.0.0.1:80 或 https://example.com',
     validate: (val) => {
       try {
-        parseProbeTarget(val.trim());
+        parseProbeTarget(safeTrim(val));
         return undefined;
       } catch (err) {
         return err instanceof Error ? err.message : '探测目标格式无效';
@@ -660,7 +664,7 @@ async function runInteractiveNetProbe(
     placeholder: '223.5.5.5',
     defaultValue: '',
     validate: (val) => {
-      const trimmed = val.trim();
+      const trimmed = safeTrim(val);
       if (!trimmed) {
         return undefined;
       }
@@ -673,8 +677,8 @@ async function runInteractiveNetProbe(
     return null;
   }
 
-  const target = targetInput.trim();
-  const dns = dnsInput.trim() || undefined;
+  const target = safeTrim(targetInput);
+  const dns = safeTrim(dnsInput) || undefined;
   const s = spinner();
   s.start(`正在执行多协议探测 (${target})...`);
   try {
@@ -710,7 +714,7 @@ async function runInteractiveSecFw(
   const portInput = await text({
     message: '请输入端口或端口段 (如 80 或 8000-8010):',
     placeholder: '443',
-    validate: (val) => (validatePortSpec(val.trim()) ? undefined : '请输入合法端口 (1-65535) 或端口段'),
+    validate: (val) => (validatePortSpec(safeTrim(val)) ? undefined : '请输入合法端口 (1-65535) 或端口段'),
   });
   if (isCancel(portInput)) {
     return null;
@@ -741,7 +745,7 @@ async function runInteractiveSecFw(
   return runSecFw({
     ...globalOpts,
     action: action as 'open' | 'close',
-    port: portInput.trim(),
+    port: safeTrim(portInput),
     proto: proto as TransportProto,
     temporary: scope === 'temporary',
     confirm: confirmFn,
@@ -772,7 +776,7 @@ async function runInteractiveSecRich(
     const idxInput = await text({
       message: '请输入要删除的规则编号 (>= 1):',
       placeholder: '1',
-      validate: (val) => (/^[1-9]\d*$/.test(val.trim()) ? undefined : '请输入 >= 1 的整数编号'),
+      validate: (val) => (/^[1-9]\d*$/.test(safeTrim(val)) ? undefined : '请输入 >= 1 的整数编号'),
     });
     if (isCancel(idxInput)) {
       return null;
@@ -780,7 +784,7 @@ async function runInteractiveSecRich(
     return runSecRich({
       ...globalOpts,
       action: 'delete',
-      index: Number(idxInput.trim()),
+      index: Number(safeTrim(idxInput)),
       confirm: confirmFn,
     });
   }
@@ -804,6 +808,7 @@ async function runInteractiveSecRich(
     const rawRule = await text({
       message: '请输入完整 firewalld 富规则字符串:',
       placeholder: 'rule family="ipv4" service name="https" accept',
+      validate: (val) => (safeTrim(val) ? undefined : '富规则字符串不能为空'),
     });
     if (isCancel(rawRule)) {
       return null;
@@ -812,7 +817,7 @@ async function runInteractiveSecRich(
       ...globalOpts,
       action: 'add',
       kind: 'custom',
-      rule: rawRule.trim(),
+      rule: safeTrim(rawRule),
       confirm: confirmFn,
     });
   }
@@ -822,20 +827,21 @@ async function runInteractiveSecRich(
     const cidrIn = await text({
       message: '请输入来源 IP 或 CIDR:',
       placeholder: '10.0.0.0/24',
-      validate: (val) => (validateIpOrCidr(val.trim()) ? undefined : '请输入合法 IPv4/IPv6 或 CIDR'),
+      validate: (val) => (validateIpOrCidr(safeTrim(val)) ? undefined : '请输入合法 IPv4/IPv6 或 CIDR'),
     });
     if (isCancel(cidrIn)) {
       return null;
     }
-    cidr = cidrIn.trim();
+    cidr = safeTrim(cidrIn);
   }
 
+  const allowEmptyPort = ruleKind === 'allow-src' || ruleKind === 'deny-src';
   const portIn = await text({
     message: '请输入目标端口 (allow/deny 可留空表示全部端口):',
-    defaultValue: ruleKind === 'allow-src' || ruleKind === 'deny-src' ? '' : '22',
+    ...(allowEmptyPort ? { defaultValue: '', placeholder: '留空表示全部端口' } : { initialValue: '22' }),
     validate: (val) => {
-      const t = val.trim();
-      if (!t && (ruleKind === 'allow-src' || ruleKind === 'deny-src')) {
+      const t = safeTrim(val);
+      if (!t && allowEmptyPort) {
         return undefined;
       }
       return validatePortSpec(t) ? undefined : '请输入合法端口或端口段';
@@ -844,7 +850,7 @@ async function runInteractiveSecRich(
   if (isCancel(portIn)) {
     return null;
   }
-  const port = portIn.trim() || undefined;
+  const port = safeTrim(portIn) || undefined;
 
   let toPort: string | undefined;
   let toAddr: string | undefined;
@@ -854,17 +860,17 @@ async function runInteractiveSecRich(
     const tpIn = await text({
       message: '请输入转发目标端口:',
       placeholder: '80',
-      validate: (val) => (validatePortSpec(val.trim()) ? undefined : '请输入合法目标端口'),
+      validate: (val) => (validatePortSpec(safeTrim(val)) ? undefined : '请输入合法目标端口'),
     });
     if (isCancel(tpIn)) {
       return null;
     }
-    toPort = tpIn.trim();
+    toPort = safeTrim(tpIn);
     const taIn = await text({
       message: '可选：转发目标 IP (本机转发直接回车跳过):',
       defaultValue: '',
       validate: (val) => {
-        const t = val.trim();
+        const t = safeTrim(val);
         if (!t) return undefined;
         return validateIpOrCidr(t) && !t.includes('/') ? undefined : '请输入合法单播 IP';
       },
@@ -872,17 +878,17 @@ async function runInteractiveSecRich(
     if (isCancel(taIn)) {
       return null;
     }
-    toAddr = taIn.trim() || undefined;
+    toAddr = safeTrim(taIn) || undefined;
   } else if (ruleKind === 'rate-limit') {
     const limIn = await text({
       message: '请输入连接速率上限 (格式 <数值>/<s|m|h|d>，如 10/m):',
       initialValue: '10/m',
-      validate: (val) => (/^[1-9]\d*\/[smhd]$/.test(val.trim()) ? undefined : '格式如 10/m'),
+      validate: (val) => (/^[1-9]\d*\/[smhd]$/.test(safeTrim(val)) ? undefined : '格式如 10/m'),
     });
     if (isCancel(limIn)) {
       return null;
     }
-    limit = limIn.trim();
+    limit = safeTrim(limIn);
   }
 
   return runSecRich({
@@ -923,7 +929,7 @@ async function runInteractiveSecWhitelist(
     const ipIn = await text({
       message: `请输入要${action === 'ban' ? '封禁' : '解封'}的 IP 或 CIDR:`,
       placeholder: '1.2.3.4',
-      validate: (val) => (validateIpOrCidr(val.trim()) ? undefined : '请输入合法 IPv4/IPv6 或 CIDR'),
+      validate: (val) => (validateIpOrCidr(safeTrim(val)) ? undefined : '请输入合法 IPv4/IPv6 或 CIDR'),
     });
     if (isCancel(ipIn)) {
       return null;
@@ -931,7 +937,7 @@ async function runInteractiveSecWhitelist(
     return runSecWhitelist({
       ...globalOpts,
       action,
-      ip: ipIn.trim(),
+      ip: safeTrim(ipIn),
       confirm: confirmFn,
     });
   }
@@ -939,7 +945,12 @@ async function runInteractiveSecWhitelist(
   const portIn = await text({
     message: '请输入要配置白名单的目标端口 (如 22 / 5432 / 6379):',
     initialValue: '22',
-    validate: (val) => (/^\d+$/.test(val.trim()) && Number(val.trim()) >= 1 && Number(val.trim()) <= 65535 ? undefined : '请输入 1-65535 的端口号'),
+    validate: (val) => {
+      const t = safeTrim(val);
+      return /^\d+$/.test(t) && Number(t) >= 1 && Number(t) <= 65535
+        ? undefined
+        : '请输入 1-65535 的端口号';
+    },
   });
   if (isCancel(portIn)) {
     return null;
@@ -949,7 +960,10 @@ async function runInteractiveSecWhitelist(
     message: '请输入允许访问的来源 IP/CIDR (多个用逗号分隔):',
     placeholder: '10.0.0.0/24,192.168.1.10',
     validate: (val) => {
-      const items = val.split(',').map((s) => s.trim()).filter(Boolean);
+      const items = safeTrim(val)
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
       return items.length > 0 && items.every((c) => validateIpOrCidr(c)) ? undefined : '请输入合法 IP/CIDR 列表';
     },
   });
@@ -960,9 +974,9 @@ async function runInteractiveSecWhitelist(
   return runSecWhitelist({
     ...globalOpts,
     action: 'whitelist',
-    port: Number(portIn.trim()),
+    port: Number(safeTrim(portIn)),
     proto: 'tcp',
-    cidrs: cidrsIn.trim(),
+    cidrs: safeTrim(cidrsIn),
     confirm: confirmFn,
   });
 }
@@ -994,7 +1008,7 @@ async function runInteractiveSecAcl(
   const pathIn = await text({
     message: '请输入要查看 POSIX ACL 的文件或目录绝对路径:',
     placeholder: '/var/log/nginx',
-    validate: (val) => (validateSafePath(val.trim()) ? undefined : '请输入安全的绝对路径'),
+    validate: (val) => (validateSafePath(safeTrim(val)) ? undefined : '请输入安全的绝对路径'),
   });
   if (isCancel(pathIn)) {
     return null;
@@ -1003,7 +1017,7 @@ async function runInteractiveSecAcl(
     ...globalOpts,
     kind: 'posix',
     action: 'list',
-    targetPath: pathIn.trim(),
+    targetPath: safeTrim(pathIn),
     confirm: confirmFn,
   });
 }
@@ -1037,6 +1051,7 @@ async function runInteractiveSecCert(
   const domainIn = await text({
     message: '请输入申请证书的域名 (多域名用逗号分隔):',
     placeholder: 'example.com,www.example.com',
+    validate: (val) => (safeTrim(val) ? undefined : '请输入至少一个合法域名'),
   });
   if (isCancel(domainIn)) {
     return null;
@@ -1044,6 +1059,7 @@ async function runInteractiveSecCert(
   const emailIn = await text({
     message: '请输入通知邮箱:',
     placeholder: 'ops@example.com',
+    validate: (val) => (safeTrim(val) ? undefined : '请输入有效的通知邮箱'),
   });
   if (isCancel(emailIn)) {
     return null;
@@ -1065,19 +1081,19 @@ async function runInteractiveSecCert(
     const wrIn = await text({
       message: '请输入 webroot 目录绝对路径:',
       initialValue: '/var/www/html',
-      validate: (val) => (validateSafePath(val.trim()) ? undefined : '请输入安全的绝对路径'),
+      validate: (val) => (validateSafePath(safeTrim(val)) ? undefined : '请输入安全的绝对路径'),
     });
     if (isCancel(wrIn)) {
       return null;
     }
-    webroot = wrIn.trim();
+    webroot = safeTrim(wrIn);
   }
 
   return runSecCert({
     ...globalOpts,
     action: 'issue',
-    domain: domainIn.trim(),
-    email: emailIn.trim(),
+    domain: safeTrim(domainIn),
+    email: safeTrim(emailIn),
     method: method as CertIssueMethod,
     webroot,
     confirm: confirmFn,

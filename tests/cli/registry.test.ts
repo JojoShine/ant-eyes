@@ -8,6 +8,7 @@ import {
   findCommandById,
   findCommandByCliString,
   parseCliCommandString,
+  formatCommandOutput,
 } from '../../src/registry.js';
 import {
   buildProgram,
@@ -354,6 +355,56 @@ describe('CLI program builder and dispatch', () => {
       }),
     );
     fwSpy.mockRestore();
+
+    // Verify formatSecFwTable does NOT emit bogus status table on write dry-run or cancellation
+    const dryOut = formatCommandOutput(
+      fwEntry,
+      {
+        title: '防火墙放行端口 80/tcp (sec fw)',
+        summary: '[DRY-RUN] 预览放行端口 80/tcp (firewalld)',
+        data: {
+          engine: 'firewalld',
+          action: 'open',
+          port: '80',
+          proto: 'tcp',
+          permanent: true,
+          dryRun: true,
+          plannedCommands: ['firewall-cmd --permanent --add-port=80/tcp'],
+          executedCommands: ['firewall-cmd --permanent --add-port=80/tcp'],
+        },
+        findings: [{ severity: 'ok', title: '演练就绪', detail: 'ok' }],
+        nextSteps: [],
+      },
+      { noColor: true },
+    );
+    expect(dryOut).not.toContain('未激活');
+    expect(dryOut).not.toContain('富规则数');
+
+    const statusOut = formatCommandOutput(
+      fwEntry,
+      {
+        title: '防火墙状态总览 (sec fw)',
+        summary: 'firewalld (运行中)',
+        data: {
+          engine: 'firewalld',
+          active: true,
+          zone: 'public',
+          policy: 'default',
+          ports: ['80/tcp'],
+          services: ['ssh'],
+          richRuleCount: 1,
+          richRules: [],
+          selinux: null,
+          apparmor: null,
+          rawRules: [],
+        },
+        findings: [],
+        nextSteps: [],
+      },
+      { noColor: true },
+    );
+    expect(statusOut).toContain('防火墙引擎');
+    expect(statusOut).toContain('运行中');
   });
 
   it('displays help cleanly with exit code 0 and rejects unknown subcommands with non-zero exit code', async () => {

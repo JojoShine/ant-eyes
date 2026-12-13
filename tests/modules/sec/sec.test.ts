@@ -351,6 +351,69 @@ describe('sec/rich: buildRichRule, buildRichCommands, and runSecRich', () => {
     expect(delDry.summary).toContain('DRY-RUN');
     expect(executed.some((c) => c.includes('[dry]firewall-cmd --permanent --remove-rich-rule='))).toBe(true);
   });
+
+  it('blocks deny-src rich rules matching active SSH_CONNECTION IP unconditionally (even with --yes)', async () => {
+    const runner = vi.fn(async (bin: string, args: string[]) => makeOkExec(bin, args, ''));
+
+    // No --port (blocks all ports) matching mapped IPv4-in-IPv6 SSH client
+    await expect(
+      runSecRich({
+        platform: RHEL_FIREWALLD_PLATFORM,
+        action: 'add',
+        kind: 'deny-src',
+        cidr: '10.88.1.0/24',
+        yes: true,
+        sshConnEnv: '::ffff:10.88.1.9 50000 10.88.1.1 22',
+        runner,
+      }),
+    ).rejects.toThrow(/SSH/);
+
+    // Port range covering SSH port (20-25 covers 22)
+    await expect(
+      runSecRich({
+        platform: DEBIAN_UFW_PLATFORM,
+        action: 'add',
+        kind: 'deny-src',
+        cidr: '::ffff:10.88.1.9',
+        port: '20-25',
+        proto: 'tcp',
+        yes: true,
+        sshConnEnv: '10.88.1.9 50000 10.88.1.1 22',
+        runner,
+      }),
+    ).rejects.toThrow(/SSH/);
+
+    // Live SSH_CONNECTION port 2222 overrides differing sshd_config Port 22
+    await expect(
+      runSecRich({
+        platform: RHEL_FIREWALLD_PLATFORM,
+        action: 'add',
+        kind: 'deny-src',
+        cidr: '10.88.1.9',
+        port: '2222',
+        proto: 'tcp',
+        yes: true,
+        sshdConfigRaw: 'Port 22\n',
+        sshConnEnv: '::ffff:10.88.1.9 50000 10.88.1.1 2222',
+        runner,
+      }),
+    ).rejects.toThrow(/SSH/);
+    expect(runner).not.toHaveBeenCalled();
+
+    // Non-SSH port (e.g. 80) is allowed
+    const allowOtherPort = await runSecRich({
+      platform: RHEL_FIREWALLD_PLATFORM,
+      action: 'add',
+      kind: 'deny-src',
+      cidr: '10.88.1.9',
+      port: '80',
+      proto: 'tcp',
+      dryRun: true,
+      sshConnEnv: '::ffff:10.88.1.9 50000 10.88.1.1 22',
+      runner,
+    });
+    expect(allowOtherPort.summary).toContain('DRY-RUN');
+  });
 });
 
 describe('sec/whitelist: SSH anti-lockout (Review Focus #2) & ban/unban', () => {
@@ -413,6 +476,7 @@ describe('sec/whitelist: SSH anti-lockout (Review Focus #2) & ban/unban', () => 
   it('detects SSH port from sshd_config / SSH_CONNECTION, plans safe whitelist, and handles ban/unban', async () => {
     expect(detectCurrentSshPort('# Port 22\nPort 2222\n', '')).toBe(2222);
     expect(detectCurrentSshPort('', '10.0.0.5 40000 10.0.0.1 2200')).toBe(2200);
+    expect(detectCurrentSshPort('Port 22\n', '::ffff:10.88.1.9 50000 10.88.1.1 2222')).toBe(2222);
     expect(detectCurrentSshPort('', '')).toBe(22);
 
     const cmds = planWhitelistChange({

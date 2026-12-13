@@ -1,12 +1,9 @@
 import { commandExists, runCommand } from '../../core/exec.js';
-import {
-  assertSshNotLockedOut,
-  extractSshClientIp,
-  validateIpOrCidr,
-} from '../../core/guard.js';
+import { assertSshNotLockedOut, validateIpOrCidr } from '../../core/guard.js';
 import type { Finding, ModuleResult, NextStep } from '../../core/types.js';
 import {
   C_ENV,
+  assertIpNotMatchingSshClient,
   buildCancelledResult,
   buildUnsupportedFirewallResult,
   buildWriteFailureResult,
@@ -72,27 +69,6 @@ function parseCidrsInput(cidrs?: string[] | string): string[] {
       .filter(Boolean);
   }
   return [];
-}
-
-function assertIpBanDoesNotLockOutSsh(ipOrCidr: string, sshConnEnv?: string): void {
-  const clientIp = extractSshClientIp(sshConnEnv);
-  if (!clientIp) {
-    return;
-  }
-
-  let matchesActiveSshClient = false;
-  try {
-    assertSshNotLockedOut(22, 22, [ipOrCidr], sshConnEnv);
-    matchesActiveSshClient = true;
-  } catch {
-    matchesActiveSshClient = false;
-  }
-
-  if (matchesActiveSshClient) {
-    throw new Error(
-      `SSH anti-lockout check failed: cannot ban ${ipOrCidr} because it matches active SSH client IP ${clientIp}. Remove your management IP from the ban target.`,
-    );
-  }
 }
 
 /**
@@ -232,7 +208,7 @@ export async function runSecWhitelist(opts: SecWhitelistOptions = {}): Promise<M
 
     // Unconditional SSH anti-lockout BEFORE checking --yes or --dry-run
     if (inferredAction === 'ban') {
-      assertIpBanDoesNotLockOutSsh(ip, opts.sshConnEnv);
+      assertIpNotMatchingSshClient(ip, opts.sshConnEnv, 'ban');
     }
 
     const { engine } = await resolveFirewallEngine({

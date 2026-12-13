@@ -1,51 +1,73 @@
 {
   "name": "ant-eyes",
-  "version": "3.2.1",
-  "description": "Linux 服务器健康检查和运维管理工具。提供系统检查、安全审计、应用监控、快速部署等功能。",
-  "main": "bin/install.js",
+  "version": "4.0.0",
+  "description": "Zero-daemon CLI tool for Linux server troubleshooting, security operations, and single-node middleware deployment",
+  "type": "module",
+  "license": "MIT",
   "bin": {
-    "ant-eyes": "./bin/install.js"
+    "ant-eyes": "dist/cli.js"
   },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "files": [
+    "dist",
+    "scripts/bootstrap.sh",
+    "scripts/build-offline-bundle.sh",
+    "README.md",
+    "README.en.md",
+    "LICENSE"
+  ],
   "scripts": {
-    "test": "node bin/install.js --list"
+    "build": "tsup",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
   },
+  "dependencies": {
+    "@clack/prompts": "^0.11.0",
+    "commander": "^13.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.0",
+    "tsup": "^8.5.1",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4"
+  },
+  "author": "ant-eyes contributors",
   "keywords": [
     "linux",
     "devops",
+    "cli",
     "operations",
+    "troubleshooting",
     "system-check",
-    "monitoring",
-    "health-check",
-    "server-management",
-    "deployment",
-    "automation",
-    "install",
-    "redis",
-    "mysql",
-    "mongodb",
+    "firewall",
     "nginx",
     "docker",
+    "compose",
+    "redis",
+    "postgresql",
+    "mysql",
+    "mongodb",
+    "minio",
+    "rustfs",
+    "kafka",
+    "rabbitmq",
     "centos",
-    "ubuntu"
+    "ubuntu",
+    "kylin",
+    "uos"
   ],
-  "author": "ant-eyes contributors",
-  "license": "MIT",
-  "files": [
-    "bin/",
-    "scripts/",
-    "README.md",
-    "README.en.md",
-    "CHANGELOG.md"
-  ],
-  "engines": {
-    "node": ">=14.0.0"
-  },
   "repository": {
     "type": "git",
-    "url": "https://github.com/JojoShine/ant-eyes.git"
+    "url": "git+https://github.com/JojoShine/ant-eyes.git"
   },
   "bugs": {
     "url": "https://github.com/JojoShine/ant-eyes/issues"
   },
-  "homepage": "https://github.com/JojoShine/ant-eyes#readme"
+  "homepage": "https://github.com/JojoShine/ant-eyes#readme",
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/"
+  }
 }

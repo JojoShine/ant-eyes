@@ -1,508 +1,144 @@
-# ant-eyes
+# ant-eyes v4.0.0
 
-Linux 服务器健康检查和运维管理工具
+[English](./README.en.md) | 简体中文
 
-简体中文 | [English](./README.en.md)
+面向**不方便接入 AI 的 Linux 服务器现场**的零常驻、纯命令行服务器排错、安全运维与单机中间件部署工具。支持无参交互式向导（TUI）与脚本化子命令（表格 / `--json`）双入口同源驱动。
 
-## 概述
+---
 
-ant-eyes 是一个全面的 Linux 服务器运维工具集，提供系统检查、服务管理、运维工具等功能。支持 CentOS、Ubuntu、Kylin、UOS 等多种 Linux 发行版。
+## 核心定位与反“重型面板”红线
 
-### 核心特性
+1. **零常驻、零端口**：不启动任何后台守护进程，不监听任何 Web 或管理端口，执行完毕即退出释放资源。
+2. **零私有状态库**：不维护自有数据库；所有操作直接读写 Linux 原生配置或标准透明的 `/opt/ant-eyes/services/<name>-<port>/docker-compose.yml`，卸载 `ant-eyes` 后已配置规则与中间件照常运行。
+3. **绝不覆盖业务站点配置**：`install nginx` 与 `ops nginx-log` 绝不改写或覆盖宿主机已有 Nginx `server` 块与业务路由。
+4. **写操作全透明可审计**：修改类命令先预览拟执行的原生命令或 Compose 配置、支持 `--dry-run`，并在变更关键文件（如 `/etc/fstab`、软件源、`hosts.allow`/`hosts.deny`）前自动创建 `.ant-eyes.bak.<YYYYMMDDHHMMSS>` 备份；白名单与富规则内置 `$SSH_CONNECTION` 防锁死校验。
+5. **零原生 C++ 编译依赖**：运行时仅依赖纯 JS 包 `commander` 与 `@clack/prompts`，无需 `node-gyp` / `gcc` 编译。
 
-- 系统健康检查：CPU、内存、磁盘、网络等关键信息
-- 安全审计：SSH 登录失败、暴力破解检测
-- 运维管理：定时任务、时间同步、磁盘管理、防火墙管理、性能检查
-- 快速部署：一键安装 Redis、MySQL、PostgreSQL、Nginx、Docker 等
-- 交互式菜单：简单易用的命令行界面
-- 模块化设计：清晰的功能划分，易于扩展
-
-## 安装
-
-### 使用 npm
-
-```bash
-npm install -g ant-eyes
-```
-
-### 从源代码安装
-
-```bash
-git clone https://github.com/JojoShine/ant-eyes.git
-cd ant-eyes
-npm install -g .
-```
+---
 
 ## 快速开始
 
-### 系统检查
+### 方式一：零前置引导安装（推荐，裸机无需预先安装 Node.js）
+
+`scripts/bootstrap.sh` 自动检测 `node`（要求 `>= 18`）：若缺失或版本过低，默认通过国内镜像（`NVM_SOURCE=https://gitee.com/mirrors/nvm.git`、`NVM_NODEJS_ORG_MIRROR=https://npmmirror.com/mirrors/node`）安装 `nvm` 与 Node.js LTS，配置 `https://registry.npmmirror.com` 并全局安装 `ant-eyes`（针对 CentOS 7 `glibc 2.17 < 2.28` 会自动提示并选用 `unofficial-builds.nodejs.org` 的 `glibc-217` 兼容构建）：
 
 ```bash
-# 系统基本信息（CPU、内存、磁盘、网络）
-ant-eyes check --system
-
-# 安全审计（SSH 登录失败、暴力破解）
-ant-eyes check --security
-
-# 服务部署信息（监听端口、Docker 容器、系统服务）
-ant-eyes check --services
-
-# 防火墙和安全检查（防火墙状态、SELinux、SUID文件）
-ant-eyes check --firewall
-
-# 网络诊断工具（接口、DNS、网关、连接统计）
-ant-eyes check --network
-
-# 完整检查（执行上述所有检查）
-ant-eyes check --full
+bash scripts/bootstrap.sh --online
+# 先预览拟执行步骤（不改动系统）
+bash scripts/bootstrap.sh --dry-run
 ```
 
-### 服务安装
+### 方式二：已有 Node.js >= 18 环境直接安装
 
 ```bash
-# 安装 Redis
-ant-eyes install redis
-
-# 批量安装
-ant-eyes install redis mysql nginx
-
-# 查看可用服务
-ant-eyes install --list
-
-# 使用 Docker Compose
-ant-eyes install --compose redis
+npm install -g ant-eyes --registry=https://registry.npmmirror.com
+ant-eyes --version
 ```
 
-### 运维管理
+### 方式三：离线服务器全量包构建与导入
+
+在联网构建机（需 Docker）生成包含 `bootstrap.sh`、`runtime/`（`nvm` + 目标架构 Node + `ant-eyes.tgz` + 离线 npm 缓存）与 `offline-repo/`（完整依赖树 `repodata/` 或 `Packages.gz`）的离线压缩包：
 
 ```bash
-# 定时任务管理
-ant-eyes manage cron
+# 1. 构建离线包（支持 ubuntu22 | rocky8 | centos7 | kylin10，x86_64 | aarch64）
+bash scripts/build-offline-bundle.sh --distro ubuntu22 --arch x86_64
 
-# 时间同步
-ant-eyes manage time
-
-# 磁盘管理
-ant-eyes manage disk
-
-# 磁盘性能检查
-ant-eyes manage performance
-
-# 防火墙管理
-ant-eyes manage firewall
+# 2. 拷贝到离线服务器解压并一键导入（零外网安装运行时并注册 /opt/ant-eyes/offline-repo）
+tar -xzf dist-offline/ant-eyes-offline-ubuntu22-x86_64.tar.gz
+sudo bash ant-eyes-offline-ubuntu22-x86_64/bootstrap.sh --offline ./ant-eyes-offline-ubuntu22-x86_64
 ```
 
-## 命令参考
+### 进入交互向导与故障剧本
 
-### check - 系统检查
-
-用法：`ant-eyes check [options]`
-
-选项：
-- `--system` - 系统基本信息（CPU、内存、磁盘、网络）
-- `--security` - 系统异常访问检查（SSH 登录、暴力破解）
-- `--services` - 系统服务部署信息
-- `--firewall` - 系统安全情况检查
-- `--network` - 网络诊断工具
-- `--full` - 完整检查（所有模块）
-
-示例：
 ```bash
-ant-eyes check --system        # 检查系统信息
-ant-eyes check --security      # 检查安全状态
-ant-eyes check --full          # 完整检查
+ant-eyes                 # 进入交互式主面板（含系统速览条与 5 大模块入口）
+ant-eyes guide           # 交互选择 5 大应急故障排查剧本
+ant-eyes guide port-unreachable --json
 ```
 
-### install - 服务安装
-
-用法：`ant-eyes install <service> [services...] [options]`
-
-可用服务：
-- `redis` - Redis 缓存数据库
-- `mysql` - MySQL 数据库
-- `postgresql` - PostgreSQL 数据库
-- `mongodb` - MongoDB 文档数据库
-- `nginx` - Nginx Web 服务器
-- `minio` - MinIO 对象存储
-- `nvm` - Node.js 版本管理器
-- `python` - Python 环境
-- `docker` - Docker 容器引擎
-
-选项：
-- `--compose` - 使用 Docker Compose 部署
-- `--list, -l` - 列出所有可用服务
-
-示例：
-```bash
-ant-eyes install redis         # 安装 Redis
-ant-eyes install mysql nginx   # 批量安装
-ant-eyes install --compose redis  # 使用 Docker Compose 安装
-ant-eyes install --list        # 查看服务列表
-```
-
-### manage - 运维管理
-
-用法：`ant-eyes manage <subcommand> [options]`
-
-子命令：
-- `cron` - Crontab 定时任务管理
-- `time` - NTP/Chrony 时间同步管理
-- `disk` - 磁盘分区管理
-- `performance` - 磁盘 I/O 性能检查
-- `firewall` - 防火墙管理（端口开放、Rich 规则）
-
-示例：
-```bash
-ant-eyes manage cron           # 管理定时任务
-ant-eyes manage time           # 管理时间同步
-ant-eyes manage disk           # 磁盘分区挂载
-ant-eyes manage performance    # 磁盘性能检查
-ant-eyes manage firewall       # 防火墙管理
-```
-
-#### manage cron - 定时任务管理
-
-交互式菜单，支持以下操作：
-1. **查看定时任务** - 显示当前用户的所有定时任务
-2. **添加新的定时任务** - 支持常用模板或自定义
-   - 每日备份 (凌晨2点)
-   - 每周清理 (周日凌晨3点)
-   - 每月检查 (1号凌晨0点)
-   - 每小时执行
-   - 自定义频率
-3. **删除定时任务** - 按编号删除不需要的任务
-4. **编辑定时任务** - 使用编辑器修改crontab
-5. **查看常用模板** - 参考预设的任务模板
-
-**使用流程：**
-```bash
-ant-eyes manage cron
-# 进入菜单后，按数字选择操作
-# 0 - 返回退出
-```
-
-#### manage time - 时间同步管理
-
-交互式菜单，支持以下操作：
-1. **查看时间同步状态** - 检查NTP/Chrony服务状态
-2. **配置NTP服务器** - 修改NTP服务器列表
-3. **手动调整系统时间** - 设置系统时间
-4. **查看时间同步指南** - 了解NTP配置方法
-
-**使用流程：**
-```bash
-ant-eyes manage time
-# 进入菜单后，按数字选择操作
-# 0 - 返回退出
-```
-
-#### manage disk - 磁盘分区管理
-
-**交互式完整磁盘管理工具，9个菜单选项：**
-
-1. **查看磁盘和分区信息** - 显示当前所有磁盘分区
-2. **查看分区类型（MBR/GPT）** - 自动检测分区表类型
-3. **创建新分区** - 支持 fdisk/gdisk 创建分区
-   - 自动检测是否需要用 fdisk (MBR) 还是 gdisk (GPT)
-   - 可选择是否立即启动分区工具
-4. **格式化分区** - 支持多种文件系统
-   - ext4（推荐）
-   - xfs（高性能）
-   - btrfs（新一代）
-   - ntfs（Windows）
-   - exfat（便携式）
-   - vfat（FAT32）
-5. **挂载分区** - 临时挂载分区到指定目录
-6. **卸载分区** - 卸载已挂载的分区
-7. **创建挂载点** - 创建新的挂载目录
-8. **配置开机自动挂载** - 编辑 /etc/fstab 实现自启
-9. **查看分区挂载指南** - 完整的操作指南
-
-**三种场景的执行顺序指南：**
-
-**场景1️⃣：新硬盘未分区（完整流程）**
-```bash
-ant-eyes manage disk
-# 第1步：菜单选项 1 - 查看磁盘信息
-#        目的：找到新硬盘（如 /dev/sdb）
-#
-# 第2步：菜单选项 2 - 查看分区类型
-#        目的：检测分区表类型（会自动创建如果不存在）
-#
-# 第3步：菜单选项 3 - 创建新分区
-#        目的：用 fdisk/gdisk 划分磁盘空间
-#        选择磁盘 → 选择是否启动工具
-#        如启动：n 创建分区 → 设置大小 → w 保存
-#
-# 第4步：菜单选项 1 - 查看磁盘信息（可选）
-#        目的：验证分区已创建（如 /dev/sdb1）
-#
-# 第5步：菜单选项 4 - 格式化分区
-#        目的：选择文件系统（推荐 ext4）
-#        确认分区名 → 输入设备名确认
-#
-# 第6步：菜单选项 5 - 挂载分区
-#        目的：临时挂载到目录（如 /mnt/data）
-#
-# 第7步：菜单选项 8 - 配置开机自启
-#        目的：编辑 /etc/fstab 永久挂载
-#
-# 完成：0 - 返回退出
-```
-
-**场景2️⃣：新硬盘已分区未格式化（跳过第3步）**
-```bash
-ant-eyes manage disk
-# 第1步：菜单选项 1 - 查看磁盘信息
-# 第4步：菜单选项 4 - 格式化分区
-# 第5步：菜单选项 5 - 挂载分区
-# 第6步：菜单选项 8 - 配置开机自启
-# 完成：0 - 返回退出
-```
-
-**场景3️⃣：分区已存在只需挂载（跳过第3、4步）**
-```bash
-ant-eyes manage disk
-# 第1步：菜单选项 1 - 查看磁盘信息（确认分区）
-# 第5步：菜单选项 5 - 挂载分区
-# 第6步：菜单选项 8 - 配置开机自启
-# 完成：0 - 返回退出
-```
-
-**⚠️ 重要提示 - 关键执行顺序：**
-
-1. **必须先格式化再挂载** - 不能颠倒
-   - ❌ 错误：先挂载未格式化的分区
-   - ✅ 正确：先格式化 → 再挂载 → 最后配置自启
-
-2. **第4步（格式化）的关键操作：**
-   - 选择要格式化的分区（如 /dev/sdb1）
-   - 选择文件系统类型
-   - **确认警告**：输入分区设备名（如 sdb1）进行确认
-   - 这一步是为了防止误操作
-
-3. **第5步（挂载）前需要第7步（创建挂载点）：**
-   - 如果挂载点不存在，先执行选项 7 创建目录
-   - 然后回到菜单执行选项 5 挂载
-
-4. **菜单选项 2 "查看分区类型"会一闪而过：**
-   - 这是正常的，脚本快速检测完成就返回菜单
-   - 信息会显示在屏幕上，可能需要快速查看
-
-**注意事项：**
-- 所有操作需要 root 权限（使用 sudo）
-- 创建和格式化分区是**不可逆操作**，会导致数据丢失
-- 格式化前务必确认选择的是正确的分区
-- 所有操作完成后**不会立即退出**，可继续其他操作（选 0 返回）
-
-#### manage firewall - 防火墙管理
-
-**交互式防火墙管理工具，支持 firewalld 和 ufw 双引擎：**
-
-1. **查看防火墙状态** - 展示当前开放端口、允许服务、Rich 规则
-2. **开放端口** - 支持单端口/端口段、tcp/udp 协议选择
-   - 可选永久生效（`--permanent`）或仅本次运行
-   - 自动检测端口是否已开放
-   - 显示常用端口服务名称参考
-3. **关闭端口** - 交互式选择关闭，同步清理永久规则
-4. **Rich 规则管理** - 交互式构建高级防火墙规则
-   - 允许/拒绝指定 IP 访问端口
-   - 允许/拒绝指定 IP 段（CIDR）访问端口
-   - 端口转发
-   - 限速（rate limit，防暴力破解）
-   - 手动输入自定义 Rich 规则
-   - 内置 Rich 规则语法说明
-5. **服务管理** - 添加/移除 firewalld 服务（http、ssh、mysql 等）
-6. **重载规则** - 一键重载防火墙配置
-
-**使用流程：**
-```bash
-ant-eyes manage firewall
-# 进入菜单后，按数字选择操作
-# 0 - 返回退出
-```
-
-**注意事项：**
-- 自动检测防火墙类型（firewalld / ufw），提供对应管理界面
-- firewalld 支持完整功能（端口、Rich 规则、服务管理）
-- ufw 支持端口开放/关闭和规则查看
-- 开放端口时可选择永久生效或临时生效
-- 所有操作需要 root 权限
-
-#### manage performance - 磁盘 I/O 性能检查
-
-**交互式磁盘性能诊断工具，4个菜单选项：**
-
-1. **iostat 实时 I/O 监控** - 查看当前磁盘 I/O 性能指标
-   - 采集 3 次样本（每次间隔 2 秒）
-   - 显示每个磁盘的吞吐量、IOPS 等指标
-   - 需要安装 sysstat 工具（脚本自动安装）
-
-2. **fio 磁盘性能基准测试** - 测试磁盘最大性能
-   - 顺序读测试（128K块）
-   - 顺序写测试（128K块）
-   - 随机读测试（4K块）
-   - 随机写测试（4K块）
-   - 混合读写测试
-   - 需要安装 fio 工具（脚本自动安装）
-
-3. **磁盘 SMART 健康检查** - 检查磁盘硬件健康状态
-   - 显示磁盘温度
-   - 检查 SMART 属性
-   - 提醒磁盘寿命预测
-   - 需要安装 smartctl 工具（脚本自动安装）
-
-4. **I/O 综合报告** - 系统 I/O 负载分析
-   - 显示磁盘利用率
-   - 分析当前 I/O 压力
-   - 提供性能优化建议
-
-**使用流程：**
-```bash
-ant-eyes manage performance
-# 菜单选项 1: 运行 iostat 监控
-# 菜单选项 2: 运行 fio 基准测试
-# 菜单选项 3: 运行 SMART 检查
-# 菜单选项 4: 查看综合报告
-# 0 - 返回退出
-```
-
-**注意事项：**
-- 所有工具会自动安装，无需手动配置
-- fio 基准测试可能耗时较长（取决于磁盘性能）
-- 建议在系统空闲时运行性能测试
-- 所有操作完成后不会立即退出，可继续进行其他操作
-
-### tools - 工具集
-
-用法：`ant-eyes <tool> [options]`
-
-可用工具：
-- `certbot` - 安装和配置 Certbot（Let's Encrypt 客户端）
-- `renew-cert` - 更新和续期 SSL 证书
-- `manage-cert` - 管理 SSL 证书
-
-示例：
-```bash
-ant-eyes certbot              # 安装 Certbot
-ant-eyes renew-cert           # 续期证书
-ant-eyes manage-cert          # 管理证书
-```
-
-## 支持的系统
-
-- CentOS 7.x, 8.x
-- Ubuntu 18.04, 20.04, 22.04
-- Kylin（麒麟）
-- UOS（统信UOS）
-
-## 常见问题
-
-### Q: 需要 root 权限吗？
-
-A: 大多数功能需要 root 权限才能获取完整信息。建议使用 `sudo` 运行：
-```bash
-sudo ant-eyes check --full
-```
-
-### Q: 如何查看帮助？
-
-A: 使用 `--help` 选项：
-```bash
-ant-eyes --help              # 显示主帮助
-ant-eyes check --help        # 显示 check 帮助
-ant-eyes install --help      # 显示 install 帮助
-```
-
-### Q: 可以批量安装多个服务吗？
-
-A: 可以。在一条命令中指定多个服务即可：
-```bash
-ant-eyes install redis mysql nginx
-```
-
-### Q: 如何使用 Docker Compose 安装服务？
-
-A: 使用 `--compose` 选项：
-```bash
-ant-eyes install --compose redis
-```
-这会将 Docker Compose 配置文件复制到当前目录，然后可以运行 `docker-compose up -d` 启动服务。
-
-### Q: 如何卸载？
-
-A: 使用 npm 卸载：
-```bash
-npm uninstall -g ant-eyes
-```
-
-## 目录结构
-
-```
-scripts/
-├── check/                # 检查模块（5个脚本）
-│   ├── check_system.sh
-│   ├── check_security.sh
-│   ├── check_services.sh
-│   ├── check_firewall.sh
-│   └── check_network.sh
-├── manage/               # 管理模块（5个脚本）
-│   ├── manage_cron.sh
-│   ├── manage_time.sh
-│   ├── manage_disk.sh
-│   ├── manage_performance.sh
-│   └── manage_firewall.sh
-├── install/              # 安装模块（9个脚本）
-│   ├── install_redis.sh
-│   ├── install_mysql.sh
-│   ├── install_postgresql.sh
-│   ├── install_mongodb.sh
-│   ├── install_nginx.sh
-│   ├── install_minio.sh
-│   ├── install_nvm.sh
-│   ├── install_python.sh
-│   └── install_docker.sh
-├── tools/                # 工具模块（3个脚本）
-│   ├── install_certbot.sh
-│   ├── renew_certificates.sh
-│   └── manage_certificates.sh
-├── compose/              # Docker Compose 配置
-│   ├── redis/
-│   ├── mysql/
-│   ├── postgresql/
-│   ├── mongodb/
-│   └── minio/
-└── utils/
-    └── common.sh         # 共享函数库
-```
-
-## 开发
-
-### 项目结构
-
-本项目采用模块化设计，每个功能都是独立的脚本文件。
-
-### 添加新的检查模块
-
-1. 在 `scripts/check/` 目录创建新脚本
-2. 加载共享函数库：`source "$SCRIPT_DIR/../utils/common.sh"`
-3. 使用现有的打印函数：`print_header`、`print_info` 等
-4. 在 `bin/install.js` 中添加路由
-
-### 添加新的管理模块
-
-1. 在 `scripts/manage/` 目录创建新脚本
-2. 遵循相同的模板和命名规范
-3. 保持交互式菜单的一致风格
-
-## 许可证
-
-MIT License
-
-## 贡献
-
-欢迎提交 Issue 和 Pull Request！
-
-## 联系方式
-
-如有问题或建议，请提交 GitHub Issue。
+内置 5 大应急排障剧本 (`guide`):
+`port-unreachable`（服务/端口连不上）、`high-cpu-load`（CPU/负载飙高）、`disk-io-full`（磁盘满/IO 卡顿）、`security-incident`（怀疑扫描/攻击/挖矿）、`middleware-unreachable`（刚装完中间件外部连不上）。
+
+---
+
+## 五大模块命令一览
+
+| 模块 | 命令 | 模式 | 说明 |
+|---|---|---|---|
+| **系统基础** | `ant-eyes sys status` | 只读 | CPU / 内存 / Swap / 磁盘 / inode / 负载 / Top 进程 / 异常服务体检 |
+| | `ant-eyes sys cron` | 修改 | 查看、按预设模板添加、按编号删除 `crontab`（5 字段校验） |
+| | `ant-eyes sys time` | 修改 | 查看时区与 NTP/Chrony 同步状态、切时区、触发 `makestep`/`ntpdate` |
+| | `ant-eyes sys disk` | 修改 | 块设备与挂载清单、过滤系统盘后的安全格式化与 UUID 挂载 |
+| | `ant-eyes sys repo` | 修改 | 软件源体检、切换阿里云/清华源（含 C7 Vault+EPEL）、挂载/回滚离线源 |
+| **网络运维** | `ant-eyes net info` | 只读 | 网卡状态 / IP / MAC / MTU / 速率 / 丢包错包、路由表与 DNS |
+| | `ant-eyes net arp` | 只读 | ARP / 邻居表解析、`FAILED` 与共享异常 MAC 告警 |
+| | `ant-eyes net ports` | 只读 | 监听端口与 PID 映射、敏感端口公网暴露风险、TCP 状态与对端 Top 10 |
+| | `ant-eyes net probe [target]` | 只读 | DNS / ICMP Ping / TCP 端口 / HTTP+TLS 证书 / 路由追踪一站式探测 |
+| **网络安全** | `ant-eyes sec fw` | 修改 | 防火墙状态总览（`firewalld`/`ufw`/`iptables` 兜底）与端口开关 |
+| | `ant-eyes sec rich` | 修改 | 富规则管理（源 IP 允许/拒绝、端口转发、限速、自定义规则、按号删除） |
+| | `ant-eyes sec whitelist` | 修改 | 按端口配置源 IP 白名单（SSH 防锁死）及 `ban`/`unban` 快捷封禁 |
+| | `ant-eyes sec acl` | 修改 | `firewalld ipset`、`hosts.allow`/`hosts.deny` 与 POSIX `getfacl`/`setfacl` |
+| | `ant-eyes sec cert` | 修改 | 本机 SSL 证书到期扫描（`<30d WARN` / `<7d CRIT`）与 Certbot 管理 |
+| **中间件安装** | `ant-eyes install ls` | 只读 | 扫描 `/opt/ant-eyes/services/` 汇总已部署 Compose 实例状态与端口 |
+| | `ant-eyes install manage <inst>` | 修改 | 对已部署实例执行 `up` / `down` / `restart` / `logs` |
+| | `ant-eyes install <middleware>` | 修改 | 单机 Compose 部署 8 大中间件（支持 `--version`/`--port`/`--registry-prefix`/`--bind-host`/`--mem-limit`）：`redis`, `postgresql`, `mysql`, `mongodb`, `minio`, `rustfs`, `kafka`, `rabbitmq` |
+| | `ant-eyes install docker \| nginx \| nvm \| python` | 修改 | 本机安装 Docker CE、零覆盖 Nginx、`nvm`+Node.js、Python 3+国内 pip 源 |
+| **运维排错** | `ant-eyes ops traffic` | 只读 | 实时网卡速率/PPS/错包丢包监控（`q` 退出，`--once` 单次）与外连 Top 8 |
+| | `ant-eyes ops nginx-log` | 只读 | 零侵入自动发现 Nginx 日志，流式分析 6 类风控命中与慢请求 Top 10 |
+| | `ant-eyes ops io` | 只读/可选压测 | `D` 状态进程、磁盘 `await`/`%util`、进程 IO Top 10、幽灵已删大文件及 `smart`/`fio` |
+| | `ant-eyes ops audit` | 只读 | SSH 成功/爆破 Top IP、`sudo` 提权与敏感账户文件近 7 天变更审计 |
+| | `ant-eyes ops threat` | 严格只读 | 异常进程、挖矿特征、矿池外连、可疑 `crontab`/`ld.so.preload`/SUID 排查 |
+
+---
+
+## 全局参数
+
+- `--json`：输出结构化 JSON（便于审计存档与脚本解析）
+- `--dry-run`：演练模式，仅预览拟执行命令与配置文件内容，不改动系统
+- `-y, --yes`：跳过非高危操作的交互确认（高危 SSH 防锁死与系统盘保护仍强制生效）
+- `--auto-install`：缺少外部依赖命令且软件源可用时自动按需安装
+- `--no-color`：关闭终端 ANSI 颜色输出（亦自动识别 `NO_COLOR` 环境变量）
+
+---
+
+## 四级缺失依赖自动解析 (`core/deps.ts`)
+
+当某项排查或管理操作依赖外部二进制（如 `iostat`、`traceroute`、`getfacl`、`smartctl`、`fio`、`lsof`、`chronyc`）时，引擎按以下 4 级顺序处理：
+
+1. **L1 优先内置直读**：能通过 `/proc`、`/sys` 或 Node.js 原生 API 完成的能力直接产出数据，不强依赖外部工具。
+2. **L2 探测现有软件源 → 按需安装**：检测 `dnf`/`yum`/`apt`（含已注册离线源）健康后，经确认或 `--auto-install` 安装对应系统包。
+3. **L3 软件源失效但外网可达 → 切换国内源后安装**：自动备份原配置，按发行版切换阿里云 / 清华镜像源（CentOS 7 自动切 Vault + EPEL）并刷新缓存后安装。
+4. **L4 完全无外网 → 引导离线本地源与降级兜底**：提示通过 `ant-eyes sys repo --load-offline <dir>` 加载离线包，同时尽可能保留 `/proc`/`/sys` 只读降级结果。
+
+---
+
+## v2 / v3 → v4 命令迁移对照
+
+执行旧命令时 `ant-eyes` 会自动输出迁移提示并正常退出（`exit 0`）：
+
+| 旧版 v2 / v3 命令 | v4 推荐命令 |
+|---|---|
+| `ant-eyes check --system` | `ant-eyes sys status` |
+| `ant-eyes check --network` | `ant-eyes net info` / `ant-eyes net ports` |
+| `ant-eyes check --security` | `ant-eyes ops audit` / `ant-eyes ops threat` |
+| `ant-eyes check --firewall` / `manage firewall` | `ant-eyes sec fw` |
+| `ant-eyes manage cron` | `ant-eyes sys cron` |
+| `ant-eyes manage time` | `ant-eyes sys time` |
+| `ant-eyes manage disk` | `ant-eyes sys disk` |
+| `ant-eyes manage performance` | `ant-eyes ops io` |
+| `ant-eyes certbot` / `renew-cert` / `manage-cert` | `ant-eyes sec cert` |
+
+---
+
+## 支持发行版矩阵
+
+| 发行版 | 包管理器 | 默认镜像 / 兼容说明 |
+|---|---|---|
+| **CentOS 7 / 8+**（含 Rocky / AlmaLinux） | `yum` / `dnf` | CentOS 7 自动切 Vault + EPEL；`bootstrap.sh` 自动检测 `glibc 2.17 < 2.28` 并引导兼容 Node 构建 |
+| **Ubuntu 18–24**（含 Debian 10–12） | `apt-get` | 自动匹配发行版代号切换阿里云 / 清华源；`ufw` / `ip -j` 原生适配 |
+| **麒麟 Kylin V10** | `dnf` / `yum` | 内置 `kylin-ant-eyes.repo` 镜像模板与 `firewalld` 适配 |
+| **统信 UOS** | `apt-get` / `dnf` | 自动识别 RPM/DEB 变体并生成对应 `uos-ant-eyes` 镜像源 |
+
+## 开源协议
+
+[MIT](./LICENSE)

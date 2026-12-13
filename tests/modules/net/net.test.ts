@@ -482,7 +482,14 @@ describe('net probe', () => {
       kind: 'url',
       url: 'https://example.com:8443/health',
     });
+    expect(parseProbeTarget('https://example.com/health?a=1&b=2')).toMatchObject({
+      host: 'example.com',
+      port: 443,
+      kind: 'url',
+      url: 'https://example.com/health?a=1&b=2',
+    });
 
+    expect(() => parseProbeTarget('https://example.com/health?a=1;id')).toThrow();
     expect(() => parseProbeTarget('8.8.8.8; rm -rf /')).toThrow();
     expect(() => parseProbeTarget('$(whoami)')).toThrow();
     expect(() => parseProbeTarget('example.com\nping')).toThrow();

@@ -118,7 +118,7 @@ export interface NetProbeOptions extends GlobalOptions {
 
 const CONTROL_OR_WS_RE = /[\x00-\x1f\x7f\s]/;
 const HOST_SHELL_META_RE = /[;|&$`<>(){}\[\]!*?\\'"]/;
-const URL_SHELL_META_RE = /[;|&$`<>\\'"()]/;
+const URL_SHELL_META_RE = /[;|$`<>\\'"()]/;
 const STRICT_IPV6_CHARS_RE = /^[0-9a-fA-F:]+$/;
 const HOSTNAME_RE =
   /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$/;

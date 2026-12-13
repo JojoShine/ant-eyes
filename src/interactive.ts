@@ -35,6 +35,8 @@ import { runSecRich, type RichRuleKind } from './modules/sec/rich.js';
 import { runSecWhitelist } from './modules/sec/whitelist.js';
 import { runSecAcl } from './modules/sec/acl.js';
 import { runSecCert, type CertIssueMethod } from './modules/sec/cert.js';
+import { runOpsTraffic } from './modules/ops/traffic.js';
+import { discoverNginxLogPaths, runOpsNginxLog } from './modules/ops/nginx-log.js';
 
 /** Real-time host status snapshot displayed in the interactive top bar. */
 export interface HeaderSnapshot {
@@ -1100,6 +1102,72 @@ async function runInteractiveSecCert(
   });
 }
 
+async function runInteractiveOpsNginxLog(
+  globalOpts: GlobalOptions,
+): Promise<ModuleResult<unknown> | null> {
+  const discoverSpinner = spinner();
+  discoverSpinner.start('正在自动发现本机可读的 Nginx 访问日志...');
+  let discovered: string[] = [];
+  try {
+    discovered = await discoverNginxLogPaths();
+    discoverSpinner.stop(
+      discovered.length > 0
+        ? `已发现 ${discovered.length} 个可读 Nginx 访问日志`
+        : '未自动发现可读 Nginx 访问日志',
+    );
+  } catch {
+    discoverSpinner.stop('Nginx 日志自动发现完成');
+  }
+
+  let selectedFile: string | undefined;
+  if (discovered.length > 0) {
+    const picked = await select({
+      message: 'Nginx 日志风控分析 (ops nginx-log) — 请选择要分析的日志文件:',
+      options: [
+        ...discovered.map((p) => ({
+          value: p,
+          label: p,
+          hint: '自动发现 (只读尾部解析)',
+        })),
+        { value: '__manual__', label: '手动输入其他日志文件路径' },
+        { value: 'back', label: '← 返回上级菜单' },
+      ],
+    });
+    if (isCancel(picked) || picked === 'back') {
+      return null;
+    }
+    if (picked !== '__manual__') {
+      selectedFile = picked;
+    }
+  }
+
+  if (!selectedFile) {
+    const manualIn = await text({
+      message: '请输入 Nginx 访问日志绝对路径:',
+      initialValue: '/var/log/nginx/access.log',
+      validate: (val) => (validateSafePath(safeTrim(val)) ? undefined : '请输入安全的绝对路径'),
+    });
+    if (isCancel(manualIn)) {
+      return null;
+    }
+    selectedFile = safeTrim(manualIn);
+  }
+
+  const analyzeSpinner = spinner();
+  analyzeSpinner.start(`正在分析 ${selectedFile} 尾部日志...`);
+  try {
+    const result = await runOpsNginxLog({
+      ...globalOpts,
+      file: selectedFile,
+    });
+    analyzeSpinner.stop(`Nginx 日志风控分析完成 (${selectedFile})`);
+    return result;
+  } catch (err) {
+    analyzeSpinner.stop(`Nginx 日志分析失败 (${selectedFile})`, 1);
+    throw err;
+  }
+}
+
 async function executeEntryInteractively(
   entry: RegistryCommand,
   globalOpts: GlobalOptions,
@@ -1127,6 +1195,10 @@ async function executeEntryInteractively(
       return runInteractiveSecAcl(globalOpts, confirmFn);
     case 'sec.cert':
       return runInteractiveSecCert(globalOpts, confirmFn);
+    case 'ops.traffic':
+      return runOpsTraffic(globalOpts);
+    case 'ops.nginx-log':
+      return runInteractiveOpsNginxLog(globalOpts);
     default: {
       if (entry.mode === 'read') {
         const s = spinner();

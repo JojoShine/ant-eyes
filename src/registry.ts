@@ -45,6 +45,15 @@ import {
   type CertInspectEntry,
   type CertIssueMethod,
 } from './modules/sec/cert.js';
+import {
+  renderTrafficTables,
+  runOpsTraffic,
+  type OpsTrafficData,
+} from './modules/ops/traffic.js';
+import {
+  runOpsNginxLog,
+  type NginxAnalysisResult,
+} from './modules/ops/nginx-log.js';
 
 /** Metadata for one of the 5 top-level navigation groups. */
 export interface TopGroupMeta {
@@ -621,6 +630,97 @@ function formatSecCertTable(result: ModuleResult<unknown>, opts: GlobalOptions):
   );
 }
 
+function formatOpsTrafficTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
+  const data = result.data as Partial<OpsTrafficData> | undefined;
+  if (!data || typeof data !== 'object') {
+    return '';
+  }
+  return renderTrafficTables(data, opts.noColor).join('\n\n');
+}
+
+function formatOpsNginxLogTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
+  const data = result.data as Partial<NginxAnalysisResult> | undefined;
+  if (!data || typeof data.totalLines !== 'number') {
+    return '';
+  }
+
+  const sections: string[] = [];
+
+  if (data.statusDistribution) {
+    sections.push(
+      renderTable(
+        ['总行数', '有效行', '异常行', '2xx', '3xx', '4xx', '5xx'],
+        [
+          [
+            String(data.totalLines),
+            String(data.validLines ?? 0),
+            String(data.malformedLines ?? 0),
+            String(data.statusDistribution['2xx'] ?? 0),
+            String(data.statusDistribution['3xx'] ?? 0),
+            String(data.statusDistribution['4xx'] ?? 0),
+            String(data.statusDistribution['5xx'] ?? 0),
+          ],
+        ],
+        { noColor: opts.noColor },
+      ),
+    );
+  }
+
+  if (Array.isArray(data.topIps) && data.topIps.length > 0) {
+    sections.push(
+      renderTable(
+        ['Top 来源 IP', '请求数'],
+        data.topIps.map((item) => [item.key, String(item.count)]),
+        { noColor: opts.noColor },
+      ),
+    );
+  }
+
+  if (Array.isArray(data.topUris) && data.topUris.length > 0) {
+    sections.push(
+      renderTable(
+        ['Top 请求 URI', '请求数'],
+        data.topUris.map((item) => [item.key, String(item.count)]),
+        { noColor: opts.noColor },
+      ),
+    );
+  }
+
+  if (Array.isArray(data.slowRequests) && data.slowRequests.length > 0) {
+    sections.push(
+      renderTable(
+        ['慢请求 URI (Top 10)', '状态码', '耗时(s)', '来源 IP', 'Upstream'],
+        data.slowRequests.map((s) => [
+          `${s.method} ${s.uri}`,
+          String(s.status),
+          String(s.requestTimeSec),
+          s.ip,
+          s.upstream ?? '-',
+        ]),
+        { noColor: opts.noColor },
+      ),
+    );
+  }
+
+  if (Array.isArray(data.riskHits) && data.riskHits.length > 0) {
+    sections.push(
+      renderTable(
+        ['风控规则', '级别', '命中次数', '涉及 IP', '样本预览'],
+        data.riskHits.map((hit) => [
+          hit.rule,
+          hit.severity.toUpperCase(),
+          String(hit.count),
+          hit.ips.slice(0, 3).join(', ') || '-',
+          hit.samples[0] ?? '-',
+        ]),
+        { noColor: opts.noColor },
+      ),
+    );
+  }
+
+  return sections.join('\n\n');
+}
+
 /**
  * Unified command registry shared across CLI subcommands, interactive panels, and guide playbooks.
  * Modules are wired incrementally and stub-free.
@@ -998,6 +1098,50 @@ export const COMMANDS: RegistryCommand[] = [
       });
     },
     formatTable: formatSecCertTable,
+  },
+  {
+    id: 'ops.traffic',
+    group: 'ops',
+    name: 'traffic',
+    title: '实时流量与活跃连接',
+    description: '实时网卡收发速率、PPS/错包丢包增量监控 (q 退出) 与 ESTABLISHED 外连 Top 8',
+    mode: 'read',
+    command: 'ant-eyes ops traffic',
+    options: [
+      { flags: '--once', description: '仅采样一次并输出报告 (非阻塞)' },
+      { flags: '--interval <sec>', description: '采样刷新间隔秒数 (默认 1)' },
+    ],
+    run: (opts) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      return runOpsTraffic({
+        ...opts,
+        once: raw.once === true ? true : undefined,
+        intervalSec: parseNumOpt(raw.interval),
+      });
+    },
+    formatTable: formatOpsTrafficTable,
+  },
+  {
+    id: 'ops.nginx-log',
+    group: 'ops',
+    name: 'nginx-log',
+    title: 'Nginx 日志发现与风控分析',
+    description: '零侵入自动发现并流式解析尾部 Nginx 日志，输出 6 类风控告警与封禁建议',
+    mode: 'read',
+    command: 'ant-eyes ops nginx-log',
+    options: [
+      { flags: '--file <path>', description: '指定 Nginx 访问日志绝对路径 (省略则自动发现)' },
+      { flags: '--lines <n>', description: '从日志尾部读取的最大行数 (默认 50000)' },
+    ],
+    run: (opts) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      return runOpsNginxLog({
+        ...opts,
+        file: strOpt(raw.file),
+        lines: parseNumOpt(raw.lines),
+      });
+    },
+    formatTable: formatOpsNginxLogTable,
   },
 ];
 

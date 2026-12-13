@@ -159,6 +159,20 @@ describe('interactive home and group menus', () => {
     expect(labels.some((l) => l.includes('probe') && l.includes('[只读]'))).toBe(true);
   });
 
+  it('renders [只读] badges for ops submenu commands (traffic, nginx-log) and exits cleanly on cancel', async () => {
+    const { startInteractiveGroup } = await import('../../src/interactive.js');
+    mockSelect.mockResolvedValueOnce(CANCEL_SYM);
+
+    await startInteractiveGroup('ops', { noColor: true });
+    expect(mockSelect).toHaveBeenCalledTimes(1);
+    const opsMenuArg = mockSelect.mock.calls[0][0] as {
+      options: { value: string; label: string }[];
+    };
+    const labels = opsMenuArg.options.map((o) => o.label);
+    expect(labels.some((l) => l.includes('traffic') && l.includes('[只读]'))).toBe(true);
+    expect(labels.some((l) => l.includes('nginx-log') && l.includes('[只读]'))).toBe(true);
+  });
+
   it('wires confirm callback for interactive write commands and executes registered next-step jumps', async () => {
     const { startInteractiveGroup } = await import('../../src/interactive.js');
 

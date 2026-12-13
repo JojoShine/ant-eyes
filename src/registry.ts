@@ -1,0 +1,506 @@
+import { renderModuleResult, renderTable } from './core/ui.js';
+import type {
+  CommandEntry,
+  CommandGroup,
+  GlobalOptions,
+  ModuleResult,
+} from './core/types.js';
+import { runSysStatus, type SystemSnapshot } from './modules/sys/status.js';
+import { runSysCron, type CronEntry, type SysCronAction } from './modules/sys/cron.js';
+import { runSysTime, type TimeStatus } from './modules/sys/time.js';
+import { runSysDisk, type SysDiskData } from './modules/sys/disk.js';
+import {
+  runSysRepo,
+  type MirrorProvider,
+  type SysRepoAction,
+} from './modules/sys/repo.js';
+
+/** Metadata for one of the 5 top-level navigation groups. */
+export interface TopGroupMeta {
+  id: Exclude<CommandGroup, 'guide'>;
+  title: string;
+  description: string;
+}
+
+/** Declarative CLI option specification attached to a registry command entry. */
+export interface CliOptionDef {
+  flags: string;
+  description: string;
+  defaultValue?: string | boolean;
+  choices?: readonly string[];
+}
+
+/** Declarative positional argument specification attached to a registry command entry. */
+export interface CliArgDef {
+  syntax: string;
+  description: string;
+}
+
+/** Extended registry entry supporting CLI option generation and table formatting while staying assignable to `CommandEntry`. */
+export interface RegistryCommand extends CommandEntry {
+  arguments?: CliArgDef[];
+  options?: CliOptionDef[];
+  formatTable?: (result: ModuleResult<unknown>, opts: GlobalOptions) => string;
+}
+
+/** Ordered list of the 5 top-level functional groups shown in CLI help and interactive home. */
+export const TOP_GROUPS: readonly TopGroupMeta[] = [
+  {
+    id: 'sys',
+    title: '系统基础',
+    description: '服务器占用体检、定时任务、时间同步、磁盘与软件源管理',
+  },
+  {
+    id: 'net',
+    title: '网络运维',
+    description: '网卡/IP/路由/ARP、连通性与寻址、端口占用',
+  },
+  {
+    id: 'sec',
+    title: '网络安全',
+    description: '防火墙状态/规则/富规则、白名单、ACL、SSL 证书',
+  },
+  {
+    id: 'install',
+    title: '中间件安装',
+    description: 'Docker/Nginx 本机安装、8 大 Compose 中间件（选版本）、运行环境',
+  },
+  {
+    id: 'ops',
+    title: '运维排错',
+    description: '实时流量、Nginx 日志风控、IO 阻塞、访问溯源、异常/挖矿检测',
+  },
+];
+
+/** Canonical v2/v3 legacy command mappings to v4 replacements. */
+export const LEGACY_HINTS: Record<string, string> = {
+  'check --system': 'ant-eyes sys status',
+  'check --network': 'ant-eyes net info / ant-eyes net ports',
+  'check --security': 'ant-eyes ops audit / ant-eyes ops threat',
+  'check --firewall': 'ant-eyes sec fw',
+  check: 'ant-eyes sys status / ant-eyes net info / ant-eyes sec fw / ant-eyes ops audit',
+  'manage firewall': 'ant-eyes sec fw',
+  'manage cron': 'ant-eyes sys cron',
+  'manage time': 'ant-eyes sys time',
+  'manage disk': 'ant-eyes sys disk',
+  'manage performance': 'ant-eyes ops io',
+  certbot: 'ant-eyes sec cert',
+  'renew-cert': 'ant-eyes sec cert',
+  'manage-cert': 'ant-eyes sec cert',
+};
+
+const GLOBAL_FLAG_TOKENS = new Set([
+  '--json',
+  '--dry-run',
+  '-y',
+  '--yes',
+  '--auto-install',
+  '--no-color',
+]);
+
+function formatLegacyHint(legacyKey: string, target: string): string {
+  return [
+    `旧版命令 "${legacyKey}" 已在 ant-eyes v4 中升级替换 (Legacy command migrated):`,
+    `请改用 -> ${target}`,
+    `提示: 运行 "ant-eyes --help" 查看完整命令树，或直接运行 "ant-eyes" 进入交互式主面板。`,
+  ].join('\n');
+}
+
+/**
+ * Inspect CLI argument tokens (excluding global flags) and return a bilingual migration hint
+ * when a legacy v2/v3 command is detected; otherwise return `null`.
+ */
+export function getLegacyMigrationHint(argv: string[]): string | null {
+  const tokens = argv.map((t) => t.trim()).filter((t) => t.length > 0 && !GLOBAL_FLAG_TOKENS.has(t));
+  if (tokens.length === 0) {
+    return null;
+  }
+
+  const head = tokens[0].toLowerCase();
+
+  if (head === 'check') {
+    const rest = tokens.slice(1).map((t) => t.toLowerCase());
+    if (rest.includes('--system')) {
+      return formatLegacyHint('check --system', LEGACY_HINTS['check --system']);
+    }
+    if (rest.includes('--network')) {
+      return formatLegacyHint('check --network', LEGACY_HINTS['check --network']);
+    }
+    if (rest.includes('--security')) {
+      return formatLegacyHint('check --security', LEGACY_HINTS['check --security']);
+    }
+    if (rest.includes('--firewall')) {
+      return formatLegacyHint('check --firewall', LEGACY_HINTS['check --firewall']);
+    }
+    return formatLegacyHint('check', LEGACY_HINTS.check);
+  }
+
+  if (head === 'manage') {
+    const sub = tokens[1]?.toLowerCase();
+    if (sub) {
+      const key = `manage ${sub}`;
+      const mapped = LEGACY_HINTS[key];
+      if (mapped) {
+        return formatLegacyHint(key, mapped);
+      }
+    }
+    return formatLegacyHint(
+      sub ? `manage ${sub}` : 'manage',
+      'ant-eyes sec fw / ant-eyes sys cron / ant-eyes sys time / ant-eyes sys disk / ant-eyes ops io',
+    );
+  }
+
+  if (head === 'certbot' || head === 'renew-cert' || head === 'manage-cert') {
+    return formatLegacyHint(head, LEGACY_HINTS[head]);
+  }
+
+  return null;
+}
+
+function formatBytesGiB(bytes?: number): string {
+  if (bytes === undefined || !Number.isFinite(bytes) || bytes <= 0) {
+    return '-';
+  }
+  const gib = bytes / (1024 * 1024 * 1024);
+  if (gib >= 1) {
+    return `${gib.toFixed(1)}G`;
+  }
+  const mib = bytes / (1024 * 1024);
+  return `${mib.toFixed(0)}M`;
+}
+
+function formatSysStatusTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
+  const snap = result.data as SystemSnapshot | undefined;
+  if (!snap || typeof snap !== 'object') {
+    return '';
+  }
+
+  const sections: string[] = [];
+
+  if (Array.isArray(snap.disks) && snap.disks.length > 0) {
+    sections.push(
+      renderTable(
+        ['挂载点', '容量%', 'Inode%', '已用', '总容量'],
+        snap.disks.map((d) => [
+          d.mount,
+          `${d.usedPercent}%`,
+          `${d.inodePercent}%`,
+          formatBytesGiB(d.usedBytes),
+          formatBytesGiB(d.totalBytes),
+        ]),
+        { noColor: opts.noColor },
+      ),
+    );
+  }
+
+  if (Array.isArray(snap.topProcesses) && snap.topProcesses.length > 0) {
+    sections.push(
+      renderTable(
+        ['PID', 'CPU%', '内存%', '命令', '用户', '状态'],
+        snap.topProcesses.slice(0, 8).map((p) => [
+          String(p.pid),
+          `${p.cpuPercent}%`,
+          `${p.memPercent}%`,
+          p.command,
+          p.user,
+          p.stat,
+        ]),
+        { noColor: opts.noColor },
+      ),
+    );
+  }
+
+  return sections.join('\n\n');
+}
+
+function formatSysCronTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
+  const data = result.data as { entries?: CronEntry[] } | undefined;
+  if (!data || !Array.isArray(data.entries) || data.entries.length === 0) {
+    return '';
+  }
+  return renderTable(
+    ['编号', '表达式', '周期说明', '命令'],
+    data.entries.map((e) => [String(e.index), e.expr, e.description, e.command]),
+    { noColor: opts.noColor },
+  );
+}
+
+function formatSysTimeTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
+  const data = result.data as Partial<TimeStatus> | undefined;
+  if (!data || typeof data.timezone !== 'string') {
+    return '';
+  }
+  return renderTable(
+    ['属性', '状态值'],
+    [
+      ['时区', data.timezone || '-'],
+      ['本地时间', data.localTime || '-'],
+      ['UTC 时间', data.utcTime || '-'],
+      ['NTP 启用', data.ntpActive ? '是' : '否'],
+      ['时钟已同步', data.ntpSynced ? '是' : '否'],
+      ['同步工具', data.syncTool || '-'],
+      ['时间源', data.source ?? '-'],
+      ['时钟偏移', data.offset ?? '-'],
+      ['Stratum', data.stratum !== null && data.stratum !== undefined ? String(data.stratum) : '-'],
+    ],
+    { noColor: opts.noColor },
+  );
+}
+
+function formatSysDiskTable(result: ModuleResult<unknown>, opts: GlobalOptions): string {
+  const data = result.data as Partial<SysDiskData> | undefined;
+  if (!data || !Array.isArray(data.devices) || data.devices.length === 0) {
+    return '';
+  }
+  const safeSet = new Set((data.safeMountable ?? []).map((d) => d.name));
+  return renderTable(
+    ['设备', '大小', '类型', '文件系统', '挂载点', '可安全挂载', 'UUID'],
+    data.devices.map((d) => [
+      d.path ?? `/dev/${d.name}`,
+      d.size || '-',
+      d.type || '-',
+      d.fstype || '-',
+      d.mountpoint || '-',
+      safeSet.has(d.name) ? '是' : '否',
+      d.uuid || '-',
+    ]),
+    { noColor: opts.noColor },
+  );
+}
+
+type ExtraOpts = Record<string, unknown>;
+
+function strOpt(val: unknown): string | undefined {
+  return typeof val === 'string' && val.trim().length > 0 ? val.trim() : undefined;
+}
+
+function parseDeleteIndex(rawOpts: ExtraOpts): number | undefined {
+  const candidate = rawOpts.deleteIndex ?? rawOpts.delete;
+  if (candidate === undefined || candidate === null || candidate === '') {
+    return undefined;
+  }
+  return typeof candidate === 'number' ? candidate : Number(candidate);
+}
+
+/**
+ * Unified command registry shared across CLI subcommands, interactive panels, and guide playbooks.
+ * Modules are wired incrementally and stub-free.
+ */
+export const COMMANDS: RegistryCommand[] = [
+  {
+    id: 'sys.status',
+    group: 'sys',
+    name: 'status',
+    title: '系统状态体检',
+    description: 'CPU/内存/Swap/磁盘/inode/负载/Top进程/异常服务体检',
+    mode: 'read',
+    command: 'ant-eyes sys status',
+    run: (opts) => runSysStatus(opts),
+    formatTable: formatSysStatusTable,
+  },
+  {
+    id: 'sys.cron',
+    group: 'sys',
+    name: 'cron',
+    title: '定时任务管理',
+    description: '查看、按模板添加、删除 crontab（含表达式校验）',
+    mode: 'write',
+    command: 'ant-eyes sys cron',
+    options: [
+      { flags: '--action <action>', description: '操作类型 (list | add | delete)', choices: ['list', 'add', 'delete'] },
+      { flags: '--expr <expr>', description: '5 字段 Cron 表达式 (如 "0 2 * * *")' },
+      { flags: '--preset <preset>', description: '预设模板 (hourly | daily-2am | weekly-sun | monthly-1st)' },
+      { flags: '--command <cmd>', description: '要调度执行的命令' },
+      { flags: '--delete <index>', description: '按编号删除定时任务 (>= 1)' },
+      { flags: '-u, --user <user>', description: '指定目标系统用户' },
+    ],
+    run: (opts) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      return runSysCron({
+        ...opts,
+        action: strOpt(raw.action) as SysCronAction | undefined,
+        expr: strOpt(raw.expr),
+        preset: strOpt(raw.preset),
+        command: strOpt(raw.command),
+        deleteIndex: parseDeleteIndex(raw),
+        user: strOpt(raw.user),
+      });
+    },
+    formatTable: formatSysCronTable,
+  },
+  {
+    id: 'sys.time',
+    group: 'sys',
+    name: 'time',
+    title: '系统时间与同步',
+    description: '查看时区与 NTP/Chrony 同步状态、切时区、手动同步',
+    mode: 'write',
+    command: 'ant-eyes sys time',
+    options: [
+      { flags: '--set-timezone <tz>', description: '设置 IANA 时区 (如 Asia/Shanghai 或 UTC)' },
+      { flags: '--sync-now', description: '立即通过 chronyc / ntpdate 触发时间同步' },
+      { flags: '--ntp-server <host>', description: '指定 ntpdate 使用的 NTP 服务器地址' },
+    ],
+    run: (opts) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      return runSysTime({
+        ...opts,
+        setTimezone: strOpt(raw.setTimezone),
+        syncNow: raw.syncNow === true ? true : undefined,
+        ntpServer: strOpt(raw.ntpServer),
+      });
+    },
+    formatTable: formatSysTimeTable,
+  },
+  {
+    id: 'sys.disk',
+    group: 'sys',
+    name: 'disk',
+    title: '磁盘与挂载管理',
+    description: '块设备与挂载清单、安全向导式格式化与 UUID 挂载',
+    mode: 'write',
+    command: 'ant-eyes sys disk',
+    options: [
+      { flags: '--action <action>', description: '操作类型 (list | mount)', choices: ['list', 'mount'] },
+      { flags: '--device <path>', description: '目标空闲块设备路径 (如 /dev/sdb)' },
+      { flags: '--mount <dir>', description: '目标挂载目录 (如 /data)' },
+      { flags: '--fs <type>', description: '文件系统类型 (ext4 | xfs | btrfs)', choices: ['ext4', 'xfs', 'btrfs'] },
+    ],
+    run: (opts) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      return runSysDisk({
+        ...opts,
+        action: strOpt(raw.action) as 'list' | 'mount' | undefined,
+        device: strOpt(raw.device),
+        mountPoint: strOpt(raw.mountPoint) ?? strOpt(raw.mount),
+        fsType: strOpt(raw.fsType) ?? strOpt(raw.fs),
+      });
+    },
+    formatTable: formatSysDiskTable,
+  },
+  {
+    id: 'sys.repo',
+    group: 'sys',
+    name: 'repo',
+    title: '软件源与离线仓库',
+    description: '软件源体检、自动切换国内可用源、挂载离线本地仓库源与备份恢复',
+    mode: 'write',
+    command: 'ant-eyes sys repo',
+    arguments: [
+      { syntax: '[offlineDir]', description: '离线仓库目录路径 (配合 --action load-offline)' },
+    ],
+    options: [
+      {
+        flags: '--action <action>',
+        description: '操作类型 (check | switch | load-offline | restore)',
+        choices: ['check', 'switch', 'load-offline', 'restore'],
+      },
+      { flags: '--mirror <provider>', description: '国内镜像源 (aliyun | tuna)', choices: ['aliyun', 'tuna'] },
+      { flags: '--load-offline [dir]', description: '快捷挂载本地离线仓库目录' },
+      { flags: '--offline-dir <dir>', description: '指定本地离线仓库目录路径' },
+      { flags: '--restore', description: '从最新 .ant-eyes.bak.* 备份回滚软件源' },
+    ],
+    run: (opts, ...args) => {
+      const raw = opts as GlobalOptions & ExtraOpts;
+      let action = strOpt(raw.action) as SysRepoAction | undefined;
+      let offlineDir =
+        strOpt(raw.offlineDir) ??
+        (typeof raw.loadOffline === 'string' ? strOpt(raw.loadOffline) : undefined) ??
+        strOpt(args[0]);
+
+      if (!action) {
+        if (raw.restore === true) {
+          action = 'restore';
+        } else if (raw.loadOffline !== undefined) {
+          action = 'load-offline';
+        } else if (raw.mirror !== undefined) {
+          action = 'switch';
+        }
+      }
+
+      return runSysRepo({
+        ...opts,
+        action,
+        mirror: strOpt(raw.mirror) as MirrorProvider | undefined,
+        offlineDir,
+      });
+    },
+  },
+];
+
+/** Return all registered commands belonging to a top-level functional group. */
+export function getCommandsByGroup(group: CommandGroup): RegistryCommand[] {
+  return COMMANDS.filter((entry) => entry.group === group);
+}
+
+/** Find a registered command by its canonical ID (e.g. `sys.status`). */
+export function findCommandById(id: string): RegistryCommand | undefined {
+  return COMMANDS.find((entry) => entry.id === id);
+}
+
+function normalizeCommandTokens(cmd: string): string[] {
+  const parts = cmd.trim().split(/\s+/).filter(Boolean);
+  if (parts[0] === 'ant-eyes') {
+    return parts.slice(1);
+  }
+  return parts;
+}
+
+/**
+ * Parse a CLI invocation string (such as a `nextStep.command`) into its matching registry entry
+ * and trailing argument tokens. Returns `undefined` for external commands (e.g. `systemctl`).
+ */
+export function parseCliCommandString(
+  cmd: string,
+): { entry: RegistryCommand; args: string[] } | undefined {
+  const tokens = normalizeCommandTokens(cmd);
+  if (tokens.length === 0) {
+    return undefined;
+  }
+
+  const candidates = [...COMMANDS]
+    .map((entry) => ({
+      entry,
+      parts: normalizeCommandTokens(entry.command),
+    }))
+    .filter((item) => item.parts.length > 0 && tokens.length >= item.parts.length)
+    .sort((a, b) => b.parts.length - a.parts.length);
+
+  for (const candidate of candidates) {
+    const matches = candidate.parts.every((part, idx) => tokens[idx] === part);
+    if (matches) {
+      return {
+        entry: candidate.entry,
+        args: tokens.slice(candidate.parts.length),
+      };
+    }
+  }
+
+  return undefined;
+}
+
+/** Find the registered command referenced by a CLI command string (e.g. `ant-eyes sys repo --action check`). */
+export function findCommandByCliString(cmd: string): RegistryCommand | undefined {
+  return parseCliCommandString(cmd)?.entry;
+}
+
+/**
+ * Format a `ModuleResult` for terminal output: clean JSON when `--json` is active,
+ * or optional structured detail table + standardized `renderModuleResult` output in human mode.
+ */
+export function formatCommandOutput(
+  entry: RegistryCommand | undefined,
+  result: ModuleResult<unknown>,
+  opts: GlobalOptions = {},
+): string {
+  if (opts.json) {
+    return renderModuleResult(result, opts);
+  }
+
+  const summaryBlock = renderModuleResult(result, opts);
+  const table = entry?.formatTable ? entry.formatTable(result, opts) : '';
+  if (!table) {
+    return summaryBlock;
+  }
+  return `${table}\n\n${summaryBlock}`;
+}

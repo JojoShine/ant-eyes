@@ -1,0 +1,200 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+const CANCEL_SYM = Symbol('clack:cancel');
+
+const mockSelect = vi.fn();
+const mockConfirm = vi.fn();
+const mockText = vi.fn();
+const mockIntro = vi.fn();
+const mockOutro = vi.fn();
+const mockNote = vi.fn();
+const mockLogError = vi.fn();
+const mockSpinnerStart = vi.fn();
+const mockSpinnerStop = vi.fn();
+
+vi.mock('@clack/prompts', () => ({
+  select: mockSelect,
+  confirm: mockConfirm,
+  text: mockText,
+  intro: mockIntro,
+  outro: mockOutro,
+  note: mockNote,
+  log: { error: mockLogError },
+  spinner: () => ({ start: mockSpinnerStart, stop: mockSpinnerStop }),
+  isCancel: (val: unknown) => val === CANCEL_SYM,
+}));
+
+const mockRunSysTime = vi.fn();
+vi.mock('../../src/modules/sys/time.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/modules/sys/time.js')>();
+  return {
+    ...actual,
+    runSysTime: mockRunSysTime,
+  };
+});
+
+const origStdinTTY = process.stdin.isTTY;
+const origStdoutTTY = process.stdout.isTTY;
+const origNoColor = process.env.NO_COLOR;
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  Object.defineProperty(process.stdin, 'isTTY', {
+    value: true,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(process.stdout, 'isTTY', {
+    value: true,
+    configurable: true,
+    writable: true,
+  });
+});
+
+afterEach(() => {
+  Object.defineProperty(process.stdin, 'isTTY', {
+    value: origStdinTTY,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(process.stdout, 'isTTY', {
+    value: origStdoutTTY,
+    configurable: true,
+    writable: true,
+  });
+  if (origNoColor === undefined) {
+    delete process.env.NO_COLOR;
+  } else {
+    process.env.NO_COLOR = origNoColor;
+  }
+});
+
+describe('interactive home and group menus', () => {
+  it('renders 5 top groups with numbers and handles Esc/cancel cleanly', async () => {
+    const { startInteractiveHome } = await import('../../src/interactive.js');
+
+    mockSelect.mockResolvedValueOnce(CANCEL_SYM);
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await startInteractiveHome({ noColor: true });
+    logSpy.mockRestore();
+
+    expect(mockIntro).toHaveBeenCalledTimes(1);
+    expect(mockSelect).toHaveBeenCalledTimes(1);
+    const selectArg = mockSelect.mock.calls[0][0] as {
+      options: { value: string; label: string; hint?: string }[];
+    };
+    expect(selectArg.options.slice(0, 5).map((o) => o.value)).toEqual([
+      'sys',
+      'net',
+      'sec',
+      'install',
+      'ops',
+    ]);
+    expect(selectArg.options[0].label).toMatch(/^1\./);
+    expect(selectArg.options[4].label).toMatch(/^5\./);
+    expect(mockOutro).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders [只读]/[修改] badges in sys submenu and handles Esc back to main menu without crashing', async () => {
+    const { startInteractiveHome } = await import('../../src/interactive.js');
+
+    // Home -> pick 'sys' -> submenu Esc -> Home exit
+    mockSelect
+      .mockResolvedValueOnce('sys')
+      .mockResolvedValueOnce(CANCEL_SYM)
+      .mockResolvedValueOnce('__exit__');
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await startInteractiveHome({ noColor: true });
+    logSpy.mockRestore();
+
+    expect(mockSelect).toHaveBeenCalledTimes(3);
+    const sysMenuArg = mockSelect.mock.calls[1][0] as {
+      options: { value: string; label: string; hint?: string }[];
+    };
+    const labels = sysMenuArg.options.map((o) => o.label);
+    expect(labels.some((l) => l.includes('status') && l.includes('[只读]'))).toBe(true);
+    expect(labels.some((l) => l.includes('repo') && l.includes('[修改]'))).toBe(true);
+    expect(mockOutro).toHaveBeenCalledTimes(1);
+  });
+
+  it('handles unpopulated group menu (e.g. net) gracefully without crashing', async () => {
+    const { startInteractiveGroup } = await import('../../src/interactive.js');
+
+    await startInteractiveGroup('net', { noColor: true });
+    expect(mockNote).toHaveBeenCalledTimes(1);
+  });
+
+  it('wires confirm callback for interactive write commands and executes registered next-step jumps', async () => {
+    const { startInteractiveGroup } = await import('../../src/interactive.js');
+
+    mockRunSysTime
+      .mockResolvedValueOnce({
+        title: '系统时间与同步状态 (sys time)',
+        summary: 'NTP 未同步',
+        data: {
+          timezone: 'Asia/Shanghai',
+          localTime: 'Sun',
+          utcTime: 'Sun',
+          ntpActive: false,
+          ntpSynced: false,
+          offset: null,
+          offsetSeconds: null,
+          stratum: null,
+          source: null,
+          syncTool: 'unknown',
+        },
+        findings: [
+          {
+            severity: 'warn',
+            title: 'NTP 未同步',
+            detail: '未同步',
+            nextCommand: 'ant-eyes sys time --sync-now',
+          },
+        ],
+        nextSteps: [{ label: '立即执行 NTP 校时', command: 'ant-eyes sys time --sync-now' }],
+      })
+      .mockResolvedValueOnce({
+        title: '立即同步系统时间 (sys time)',
+        summary: '已完成时间同步',
+        data: { executedCommand: 'chronyc makestep' },
+        findings: [{ severity: 'ok', title: '系统时间同步成功', detail: 'chronyc makestep' }],
+        nextSteps: [],
+      });
+
+    // Submenu -> pick sys.time -> pick status -> jump to 'ant-eyes sys time --sync-now' -> submenu back
+    mockSelect
+      .mockResolvedValueOnce('sys.time')
+      .mockResolvedValueOnce('status')
+      .mockResolvedValueOnce('ant-eyes sys time --sync-now')
+      .mockResolvedValueOnce('__back__');
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await startInteractiveGroup('sys', { noColor: true });
+    logSpy.mockRestore();
+
+    expect(mockRunSysTime).toHaveBeenCalledTimes(2);
+    const secondCallOpts = mockRunSysTime.mock.calls[1][0] as {
+      syncNow?: boolean;
+      confirm?: (msg: string) => Promise<boolean>;
+    };
+    expect(secondCallOpts.syncNow).toBe(true);
+    expect(typeof secondCallOpts.confirm).toBe('function');
+  });
+
+  it('exits immediately on non-TTY stdin without hanging', async () => {
+    const { startInteractiveHome } = await import('../../src/interactive.js');
+    Object.defineProperty(process.stdin, 'isTTY', {
+      value: false,
+      configurable: true,
+      writable: true,
+    });
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await startInteractiveHome({ noColor: true });
+    expect(logSpy).toHaveBeenCalled();
+    logSpy.mockRestore();
+    expect(mockSelect).not.toHaveBeenCalled();
+  });
+});

@@ -1,0 +1,383 @@
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import {
+  TOP_GROUPS,
+  COMMANDS,
+  LEGACY_HINTS,
+  getLegacyMigrationHint,
+  getCommandsByGroup,
+  findCommandById,
+  findCommandByCliString,
+  parseCliCommandString,
+} from '../../src/registry.js';
+import {
+  buildProgram,
+  extractGlobalOptions,
+  runCli,
+  isMainModule,
+} from '../../src/cli.js';
+import {
+  renderLiveStatusHeader,
+  type HeaderSnapshot,
+} from '../../src/interactive.js';
+
+const origNoColor = process.env.NO_COLOR;
+const origIsTTY = process.stdout.isTTY;
+
+afterEach(() => {
+  if (origNoColor === undefined) {
+    delete process.env.NO_COLOR;
+  } else {
+    process.env.NO_COLOR = origNoColor;
+  }
+  Object.defineProperty(process.stdout, 'isTTY', {
+    value: origIsTTY,
+    configurable: true,
+    writable: true,
+  });
+});
+
+describe('command registry (TOP_GROUPS, COMMANDS, helpers)', () => {
+  it('registers exactly 5 top-level groups in spec order with Chinese titles and descriptions', () => {
+    expect(TOP_GROUPS.map((g) => g.id)).toEqual(['sys', 'net', 'sec', 'install', 'ops']);
+    for (const group of TOP_GROUPS) {
+      expect(group.title.trim().length).toBeGreaterThan(0);
+      expect(group.description.trim().length).toBeGreaterThan(0);
+    }
+  });
+
+  it('wires stub-free sys commands with valid metadata and lookup helpers', () => {
+    const sysCmds = getCommandsByGroup('sys');
+    expect(sysCmds.map((c) => c.id)).toEqual([
+      'sys.status',
+      'sys.cron',
+      'sys.time',
+      'sys.disk',
+      'sys.repo',
+    ]);
+
+    for (const entry of COMMANDS) {
+      expect(entry.id).toBeTruthy();
+      expect(entry.title.trim().length).toBeGreaterThan(0);
+      expect(entry.description.trim().length).toBeGreaterThan(0);
+      expect(['read', 'write']).toContain(entry.mode);
+      expect(entry.command.startsWith('ant-eyes ')).toBe(true);
+      expect(typeof entry.run).toBe('function');
+    }
+
+    expect(findCommandById('sys.status')?.mode).toBe('read');
+    expect(findCommandById('sys.repo')?.mode).toBe('write');
+    expect(findCommandByCliString('ant-eyes sys status')?.id).toBe('sys.status');
+    expect(findCommandByCliString('ant-eyes sys repo --action check')?.id).toBe('sys.repo');
+    expect(findCommandByCliString('sys disk --device /dev/sdb --mount /data')?.id).toBe('sys.disk');
+    expect(findCommandByCliString('systemctl status nginx.service')).toBeUndefined();
+
+    const parsed = parseCliCommandString('ant-eyes sys time --sync-now');
+    expect(parsed?.entry.id).toBe('sys.time');
+    expect(parsed?.args).toEqual(['--sync-now']);
+  });
+});
+
+describe('legacy v2/v3 command migration hints', () => {
+  it('maps every legacy v2/v3 command to v4 equivalents', () => {
+    expect(Object.keys(LEGACY_HINTS)).toEqual(
+      expect.arrayContaining([
+        'check --system',
+        'check --network',
+        'check --security',
+        'check --firewall',
+        'check',
+        'manage firewall',
+        'manage cron',
+        'manage time',
+        'manage disk',
+        'manage performance',
+        'certbot',
+        'renew-cert',
+        'manage-cert',
+      ]),
+    );
+
+    expect(getLegacyMigrationHint(['check', '--system'])).toContain('ant-eyes sys status');
+    const netHint = getLegacyMigrationHint(['check', '--network']);
+    expect(netHint).toContain('ant-eyes net info');
+    expect(netHint).toContain('ant-eyes net ports');
+
+    const secHint = getLegacyMigrationHint(['check', '--security']);
+    expect(secHint).toContain('ant-eyes ops audit');
+    expect(secHint).toContain('ant-eyes ops threat');
+
+    expect(getLegacyMigrationHint(['check', '--firewall'])).toContain('ant-eyes sec fw');
+
+    const genericCheck = getLegacyMigrationHint(['check']);
+    expect(genericCheck).toContain('sys status');
+    expect(genericCheck).toContain('net info');
+    expect(genericCheck).toContain('sec fw');
+    expect(genericCheck).toContain('ops audit');
+
+    expect(getLegacyMigrationHint(['manage', 'firewall'])).toContain('ant-eyes sec fw');
+    expect(getLegacyMigrationHint(['manage', 'cron'])).toContain('ant-eyes sys cron');
+    expect(getLegacyMigrationHint(['manage', 'time'])).toContain('ant-eyes sys time');
+    expect(getLegacyMigrationHint(['manage', 'disk'])).toContain('ant-eyes sys disk');
+    expect(getLegacyMigrationHint(['manage', 'performance'])).toContain('ant-eyes ops io');
+
+    expect(getLegacyMigrationHint(['certbot'])).toContain('ant-eyes sec cert');
+    expect(getLegacyMigrationHint(['renew-cert'])).toContain('ant-eyes sec cert');
+    expect(getLegacyMigrationHint(['manage-cert'])).toContain('ant-eyes sec cert');
+  });
+
+  it('handles global flags alongside legacy commands and ignores modern v4 commands', () => {
+    expect(getLegacyMigrationHint(['--no-color', 'check', '--system'])).toContain('ant-eyes sys status');
+    expect(getLegacyMigrationHint(['sys', 'status'])).toBeNull();
+    expect(getLegacyMigrationHint(['--help'])).toBeNull();
+    expect(getLegacyMigrationHint([])).toBeNull();
+  });
+});
+
+describe('CLI program builder and dispatch', () => {
+  it('parses all global flags (--json, --dry-run, -y, --auto-install, --no-color)', async () => {
+    const program = buildProgram({
+      isTTY: () => true,
+      onInteractiveHome: vi.fn(async () => {}),
+    });
+    program.exitOverride();
+
+    await program.parseAsync([
+      'node',
+      'ant-eyes',
+      '--json',
+      '--dry-run',
+      '-y',
+      '--auto-install',
+      '--no-color',
+    ]);
+
+    const parsed = extractGlobalOptions(program.opts());
+    expect(parsed).toEqual({
+      json: true,
+      dryRun: true,
+      yes: true,
+      autoInstall: true,
+      noColor: true,
+    });
+  });
+
+  it('registers all 5 top-level groups and executes sys repo --dry-run and sys time --dry-run cleanly', async () => {
+    const repoLines: string[] = [];
+    const repoExit = await runCli(
+      ['node', 'ant-eyes', 'sys', 'repo', '--dry-run', '--json'],
+      {
+        writeOut: (t) => repoLines.push(t),
+        writeErr: () => {},
+      },
+    );
+    expect(repoExit).toBe(0);
+    const repoPayload = JSON.parse(repoLines.join('\n'));
+    expect(repoPayload.data.action).toBe('check');
+
+    const timeLines: string[] = [];
+    const timeExit = await runCli(
+      ['node', 'ant-eyes', 'sys', 'time', '--set-timezone', 'Asia/Shanghai', '--dry-run', '--json'],
+      {
+        writeOut: (t) => timeLines.push(t),
+        writeErr: () => {},
+      },
+    );
+    expect(timeExit).toBe(0);
+    const timePayload = JSON.parse(timeLines.join('\n'));
+    expect(timePayload.data.setTimezone).toBe('Asia/Shanghai');
+    expect(timePayload.data.dryRun).toBe(true);
+  });
+
+  it('forwards sys repo (--action/--mirror/--load-offline/--restore), sys disk (--mount/--fs), and sys cron (--delete) flags accurately', async () => {
+    const repoEntry = findCommandById('sys.repo')!;
+    const repoSpy = vi.spyOn(repoEntry, 'run').mockResolvedValue({
+      title: 'mock',
+      summary: 'mock',
+      data: {},
+      findings: [],
+      nextSteps: [],
+    });
+
+    await runCli(
+      ['node', 'ant-eyes', 'sys', 'repo', '--action', 'switch', '--mirror', 'tuna', '--dry-run'],
+      { writeOut: () => {}, writeErr: () => {} },
+    );
+    expect(repoSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ action: 'switch', mirror: 'tuna', dryRun: true }),
+    );
+
+    await runCli(
+      ['node', 'ant-eyes', 'sys', 'repo', '--load-offline', '/tmp/off-repo', '--dry-run'],
+      { writeOut: () => {}, writeErr: () => {} },
+    );
+    expect(repoSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ loadOffline: '/tmp/off-repo', dryRun: true }),
+    );
+
+    await runCli(
+      ['node', 'ant-eyes', 'sys', 'repo', '--restore', '--dry-run'],
+      { writeOut: () => {}, writeErr: () => {} },
+    );
+    expect(repoSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ restore: true, dryRun: true }),
+    );
+    repoSpy.mockRestore();
+
+    const diskEntry = findCommandById('sys.disk')!;
+    const diskSpy = vi.spyOn(diskEntry, 'run').mockResolvedValue({
+      title: 'mock',
+      summary: 'mock',
+      data: {},
+      findings: [],
+      nextSteps: [],
+    });
+    await runCli(
+      ['node', 'ant-eyes', 'sys', 'disk', '--device', '/dev/sdb', '--mount', '/data', '--fs', 'xfs', '--dry-run'],
+      { writeOut: () => {}, writeErr: () => {} },
+    );
+    expect(diskSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ device: '/dev/sdb', mount: '/data', fs: 'xfs', dryRun: true }),
+    );
+    diskSpy.mockRestore();
+
+    const cronEntry = findCommandById('sys.cron')!;
+    const cronSpy = vi.spyOn(cronEntry, 'run').mockResolvedValue({
+      title: 'mock',
+      summary: 'mock',
+      data: {},
+      findings: [],
+      nextSteps: [],
+    });
+    await runCli(
+      ['node', 'ant-eyes', 'sys', 'cron', '--delete', '2', '--dry-run'],
+      { writeOut: () => {}, writeErr: () => {} },
+    );
+    expect(cronSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ delete: '2', dryRun: true }),
+    );
+    cronSpy.mockRestore();
+    const cronOut: string[] = [];
+    const cronCode = await runCli(
+      ['node', 'ant-eyes', 'sys', 'cron', '--delete', '0', '--json'],
+      { writeOut: (t) => cronOut.push(t), writeErr: () => {} },
+    );
+    expect(cronCode).toBe(0);
+    expect(JSON.parse(cronOut.join('\n')).data.deleteIndex).toBe(0);
+
+    const diskOut: string[] = [];
+    const diskCode = await runCli(
+      ['node', 'ant-eyes', 'sys', 'disk', '--device', '/dev/sdb', '--mount', '/boot/', '--fs', 'xfs', '--json'],
+      { writeOut: (t) => diskOut.push(t), writeErr: () => {} },
+    );
+    expect(diskCode).toBe(0);
+    expect(JSON.parse(diskOut.join('\n')).data.mountPoint).toBe('/boot');
+  });
+
+  it('displays help cleanly with exit code 0 and rejects unknown subcommands with non-zero exit code', async () => {
+    const helpOut: string[] = [];
+    const helpCode = await runCli(['node', 'ant-eyes', '--help'], {
+      writeOut: (t) => helpOut.push(t),
+      writeErr: () => {},
+    });
+    expect(helpCode).toBe(0);
+    const helpText = helpOut.join('\n');
+    for (const group of TOP_GROUPS) {
+      expect(helpText).toContain(group.id);
+    }
+    expect(helpText).toContain('--json');
+    expect(helpText).toContain('--dry-run');
+    expect(helpText).toContain('--auto-install');
+
+    const errOut: string[] = [];
+    const errCode = await runCli(['node', 'ant-eyes', 'nonexistent-cmd'], {
+      writeOut: () => {},
+      writeErr: (t) => errOut.push(t),
+    });
+    expect(errCode).not.toBe(0);
+  });
+
+  it('prints legacy migration hint and exits with code 0', async () => {
+    const out: string[] = [];
+    const exitCode = await runCli(['node', 'ant-eyes', 'check', '--system'], {
+      writeOut: (t) => out.push(t),
+      writeErr: () => {},
+    });
+
+    expect(exitCode).toBe(0);
+    expect(out.join('\n')).toContain('ant-eyes sys status');
+  });
+
+  it('launches interactive home on TTY with no subcommand and prints help on non-TTY without hanging', async () => {
+    const onHome = vi.fn(async () => {});
+    const ttyExit = await runCli(['node', 'ant-eyes', '--no-color'], {
+      isTTY: () => true,
+      onInteractiveHome: onHome,
+      writeOut: () => {},
+      writeErr: () => {},
+    });
+    expect(ttyExit).toBe(0);
+    expect(onHome).toHaveBeenCalledTimes(1);
+    expect(onHome).toHaveBeenCalledWith(expect.objectContaining({ noColor: true }));
+
+    const nonTtyOut: string[] = [];
+    const nonTtyHome = vi.fn(async () => {});
+    const nonTtyExit = await runCli(['node', 'ant-eyes'], {
+      isTTY: () => false,
+      onInteractiveHome: nonTtyHome,
+      writeOut: (t) => nonTtyOut.push(t),
+      writeErr: () => {},
+    });
+    expect(nonTtyExit).toBe(0);
+    expect(nonTtyHome).not.toHaveBeenCalled();
+    expect(nonTtyOut.join('\n')).toContain('ant-eyes');
+  });
+
+  it('does not detect vitest runner as main module', () => {
+    expect(isMainModule(import.meta.url, '/tmp/vitest-worker.js')).toBe(false);
+  });
+});
+
+describe('live status header rendering', () => {
+  const baseSnapshot: HeaderSnapshot = {
+    hostname: 'web-prod-01',
+    osName: 'Ubuntu 22.04',
+    kernel: '5.15.0-91-generic',
+    primaryIp: '10.0.1.25',
+    cpuPercent: 32,
+    memPercent: 84,
+    diskPercent: 93,
+    isRoot: true,
+  };
+
+  it('formats hostname, OS/kernel, IP, CPU/Mem/Disk badges, and root/user badge on a single line without ANSI when noColor is true', () => {
+    const header = renderLiveStatusHeader(baseSnapshot, { noColor: true });
+    expect(header).not.toContain('\n');
+    expect(header).not.toContain('\x1b[');
+    expect(header).toContain('web-prod-01');
+    expect(header).toContain('Ubuntu 22.04');
+    expect(header).toContain('5.15.0-91-generic');
+    expect(header).toContain('10.0.1.25');
+    expect(header).toContain('32%');
+    expect(header).toContain('OK');
+    expect(header).toContain('84%');
+    expect(header).toContain('WARN');
+    expect(header).toContain('93%');
+    expect(header).toContain('CRIT');
+    expect(header).toContain('root');
+
+    const nonRootHeader = renderLiveStatusHeader({ ...baseSnapshot, isRoot: false }, { noColor: true });
+    expect(nonRootHeader).toContain('普通用户');
+  });
+
+  it('respects NO_COLOR env var and emits ANSI badges on TTY when colors are enabled', () => {
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true, writable: true });
+    delete process.env.NO_COLOR;
+
+    const colored = renderLiveStatusHeader(baseSnapshot);
+    expect(colored).toContain('\x1b[');
+
+    process.env.NO_COLOR = '1';
+    const uncolored = renderLiveStatusHeader(baseSnapshot);
+    expect(uncolored).not.toContain('\x1b[');
+  });
+});

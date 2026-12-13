@@ -1232,9 +1232,10 @@ async function executeCliJump(
     ...globalOpts,
     ...parsedOpts,
     confirm: createInteractiveConfirm({ ...globalOpts, ...parsedOpts }),
-  } as GlobalOptions;
+  } as GlobalOptions & { once?: boolean };
 
-  if (entry.mode === 'read') {
+  const bypassSpinner = entry.id === 'ops.traffic' && !mergedOpts.once;
+  if (entry.mode === 'read' && !bypassSpinner) {
     const s = spinner();
     s.start(`正在执行 ${cliCommand}...`);
     try {

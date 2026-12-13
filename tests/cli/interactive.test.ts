@@ -33,6 +33,26 @@ vi.mock('../../src/modules/sys/time.js', async (importOriginal) => {
   };
 });
 
+const mockRunOpsTraffic = vi.fn();
+vi.mock('../../src/modules/ops/traffic.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/modules/ops/traffic.js')>();
+  return {
+    ...actual,
+    runOpsTraffic: mockRunOpsTraffic,
+  };
+});
+
+const mockDiscoverNginxLogPaths = vi.fn();
+const mockRunOpsNginxLog = vi.fn();
+vi.mock('../../src/modules/ops/nginx-log.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/modules/ops/nginx-log.js')>();
+  return {
+    ...actual,
+    discoverNginxLogPaths: mockDiscoverNginxLogPaths,
+    runOpsNginxLog: mockRunOpsNginxLog,
+  };
+});
+
 const origStdinTTY = process.stdin.isTTY;
 const origStdoutTTY = process.stdout.isTTY;
 const origNoColor = process.env.NO_COLOR;
@@ -305,5 +325,83 @@ describe('interactive home and group menus', () => {
     await startInteractiveGroup('sec', { noColor: true, dryRun: true });
     logSpy2.mockRestore();
     expect(mockLogError).toHaveBeenCalled();
+  });
+
+  it('bypasses clack spinner when jumping to live ant-eyes ops traffic from nextSteps (and keeps spinner for --once)', async () => {
+    const { startInteractiveGroup } = await import('../../src/interactive.js');
+
+    mockDiscoverNginxLogPaths.mockResolvedValueOnce(['/var/log/nginx/access.log']);
+    mockRunOpsNginxLog.mockResolvedValueOnce({
+      title: 'Nginx 访问日志风控分析 (ops nginx-log)',
+      summary: '分析完成',
+      data: {
+        logPath: '/var/log/nginx/access.log',
+        totalLines: 1,
+        validLines: 1,
+        malformedLines: 0,
+        statusDistribution: { '2xx': 1, '3xx': 0, '4xx': 0, '5xx': 0, other: 0 },
+        topIps: [{ key: '1.2.3.4', count: 1 }],
+        topUris: [{ key: '/', count: 1 }],
+        slowRequests: [],
+        riskHits: [],
+        offendingIps: [],
+      },
+      findings: [{ severity: 'ok', title: 'ok', detail: 'ok' }],
+      nextSteps: [
+        { label: '查看实时网络流量与活跃外连', command: 'ant-eyes ops traffic' },
+        { label: '单次采样实时流量', command: 'ant-eyes ops traffic --once' },
+      ],
+    });
+
+    let spinnerActiveDuringLiveTraffic = false;
+    mockRunOpsTraffic
+      .mockImplementationOnce(async () => {
+        spinnerActiveDuringLiveTraffic = mockSpinnerStart.mock.calls.length !== mockSpinnerStop.mock.calls.length;
+        return {
+          title: '实时网络流量与活跃连接监控 (ops traffic)',
+          summary: 'ok',
+          data: {
+            source: 'proc-net-dev',
+            peerSource: 'unavailable',
+            intervalSec: 1,
+            interfaces: [],
+            establishedPeers: [],
+          },
+          findings: [],
+          nextSteps: [{ label: '单次采样', command: 'ant-eyes ops traffic --once' }],
+        };
+      })
+      .mockImplementationOnce(async () => ({
+        title: '实时网络流量与活跃连接监控 (ops traffic)',
+        summary: 'once ok',
+        data: {
+          source: 'proc-net-dev',
+          peerSource: 'unavailable',
+          intervalSec: 1,
+          interfaces: [],
+          establishedPeers: [],
+        },
+        findings: [],
+        nextSteps: [],
+      }));
+
+    // ops -> ops.nginx-log -> pick discovered file -> jump 'ant-eyes ops traffic' -> jump 'ant-eyes ops traffic --once' -> submenu back
+    mockSelect
+      .mockResolvedValueOnce('ops.nginx-log')
+      .mockResolvedValueOnce('/var/log/nginx/access.log')
+      .mockResolvedValueOnce('ant-eyes ops traffic')
+      .mockResolvedValueOnce('ant-eyes ops traffic --once')
+      .mockResolvedValueOnce('__back__');
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await startInteractiveGroup('ops', { noColor: true });
+    logSpy.mockRestore();
+
+    expect(mockRunOpsTraffic).toHaveBeenCalledTimes(2);
+    expect(spinnerActiveDuringLiveTraffic).toBe(false);
+    expect(mockSpinnerStart.mock.calls.some(([msg]) => String(msg) === '正在执行 ant-eyes ops traffic...')).toBe(false);
+    expect(mockSpinnerStart.mock.calls.some(([msg]) => String(msg) === '正在执行 ant-eyes ops traffic --once...')).toBe(true);
+    expect((mockRunOpsTraffic.mock.calls[0][0] as { once?: boolean }).once).toBeUndefined();
+    expect((mockRunOpsTraffic.mock.calls[1][0] as { once?: boolean }).once).toBe(true);
   });
 });
